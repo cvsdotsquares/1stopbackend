@@ -33,7 +33,7 @@ class InstructorItineraryController {
   async getResults(req, res) {
     try {
       const dayParam = req.query.day;
-      const data = await getInstructorResultsPage(this.pool, dayParam);
+      const data = await getInstructorResultsPage(this.pool, dayParam, req.query.booking);
 
       return res.json({
         success: true,
@@ -65,6 +65,12 @@ class InstructorItineraryController {
       });
     } catch (err) {
       console.error('[INSTRUCTOR][ITINERARY][SAVE_RESULTS]', err);
+      if (err.code === 'VALIDATION') {
+        return res.status(400).json({
+          success: false,
+          message: err.message,
+        });
+      }
       return res.status(500).json({
         success: false,
         message: 'Failed to save student results',

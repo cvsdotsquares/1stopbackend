@@ -45,6 +45,86 @@ function shiftDay(day, deltaDays) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function resultsDateWindow(dayParam) {
+  const today = getCurrentMysqlDateTime().slice(0, 10);
+  const minDay = shiftDay(today, -7);
+  const requested = normalizeDayParam(dayParam);
+  const allowed = requested >= minDay && requested <= today;
+  return {
+    day: allowed ? requested : today,
+    today,
+    min_day: minDay,
+    max_day: today,
+    clamped: !allowed,
+  };
+}
+
+function certificateNameKey(name, licence) {
+  return `${trim(name).toLowerCase()}|${trim(licence).toUpperCase()}`;
+}
+
+function pickIssuedCertificate(rows) {
+  if (!rows || !rows.length) return null;
+  const live = rows.find((row) => trim(row.certificate_voided) !== 'yes');
+  const row = live || rows[0];
+  const voided = trim(row.certificate_voided) === 'yes';
+  return {
+    certificate_state: voided ? 'voided' : 'issued',
+    certificate_id: Number(row.id),
+    certificate_book_id: Number(row.dl_return_id),
+    certificate_no: String(row.certificate_no || ''),
+  };
+}
+
+async function attachIssuedCertificates(pool, day, locations) {
+  const [rows] = await pool.query(
+    `SELECT id, dl_return_id, certificate_no, attendee_id, attendee_name, attendee_licence, certificate_voided
+     FROM dl_return_certificates
+     WHERE completion_date = ?
+       AND TRIM(IFNULL(attendee_name, '')) <> ''`,
+    [day]
+  );
+  const byAttendee = new Map();
+  const byName = new Map();
+  for (const row of rows || []) {
+    const attendeeId = Number(row.attendee_id) || 0;
+    if (attendeeId > 0) {
+      const list = byAttendee.get(attendeeId) || [];
+      list.push(row);
+      byAttendee.set(attendeeId, list);
+    }
+    const key = certificateNameKey(row.attendee_name, row.attendee_licence);
+    if (!key.endsWith('|')) {
+      const list = byName.get(key) || [];
+      list.push(row);
+      byName.set(key, list);
+    }
+  }
+  const empty = {
+    certificate_state: 'none',
+    certificate_id: 0,
+    certificate_book_id: 0,
+    certificate_no: '',
+  };
+  for (const loc of locations) {
+    for (const evt of loc.events) {
+      for (const booking of evt.bookings) {
+        const direct = pickIssuedCertificate(byAttendee.get(booking.attendee_id));
+        const fallback = pickIssuedCertificate(
+          byName.get(
+            certificateNameKey(
+              `${booking.first_name} ${booking.sur_name}`,
+              booking.license_number
+            )
+          )
+        );
+        Object.assign(booking, direct || fallback || empty);
+      }
+    }
+  }
+  return locations;
+}
+
 function formatDayHeading(day) {
   const d = new Date(`${day}T12:00:00`);
   if (Number.isNaN(d.getTime())) return day;
@@ -275,7 +355,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
 
   const [locations, dayNote, bookingRows] = await Promise.all([
     pool.query(
-      "SELECT id, location_name FROM locations WHERE status = '1' ORDER BY location_name ASC"
+      "SELECT id, location_name, loc_abb FROM locations WHERE status = '1' ORDER BY location_name ASC"
     ).then(([rows]) => rows || []),
     getDayNote(pool, day),
     pool.query(
@@ -284,8 +364,9 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
               booking_attendees.first_name, booking_attendees.sur_name,
               booking_attendees.contact1, booking_attendees.contact2, booking_attendees.contact3,
               booking_attendees.admin_notes, booking_attendees.notes, booking_attendees.email,
+              booking_attendees.id AS attendee_row_id,
               booking_attendees.vehicle_type, booking_attendees.license_number,
-              courses.course_name, courses.send_feedback_mail,
+              courses.course_name, courses.is_cbt, courses.send_feedback_mail,
               course_events.course_id AS course_event_course_id,
               course_event_dates.event_start_time
        FROM bookings
@@ -360,6 +441,11 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
             notes: b.notes || '',
             has_multiple_booking: hasMultiple,
             contact_missing: contactMissing,
+            attendee_id: Number(b.attendee_row_id) || 0,
+            certificate_state: 'none',
+            certificate_id: 0,
+            certificate_book_id: 0,
+            certificate_no: '',
           });
         }
 
@@ -367,6 +453,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
           course_event_id: eventId,
           course_id: courseId,
           course_name: first.course_name || 'Course',
+          is_cbt: Number(first.is_cbt) === 1,
           event_type: eventMeta.event_type,
           day_number: eventMeta.day_number,
           event_start_time: eventMeta.event_start_time,
@@ -381,10 +468,13 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
     locationPayload.push({
       location_id: locationId,
       location_name: loc.location_name,
+      location_abbreviation: loc.loc_abb || '',
       vehicle_status: vehicleStatus,
       events,
     });
   }
+
+  await attachIssuedCertificates(pool, day, locationPayload);
 
   return {
     day,
@@ -400,13 +490,44 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
  * Legacy parity: public_html/instructor/result_updates.php
  * Fetches the daily student results form data.
  */
-async function getInstructorResultsPage(pool, dayParam) {
-  const day = normalizeDayParam(dayParam);
-  const today = getCurrentMysqlDateTime().slice(0, 10);
+async function bookingEventDays(pool, bookingId) {
+  const id = Number(bookingId);
+  if (!Number.isFinite(id) || id <= 0) return [];
+  const [rows] = await pool.query(
+    `SELECT DATE_FORMAT(ced.event_date, '%Y-%m-%d') AS event_day
+     FROM bookings b
+     JOIN course_event_dates ced ON ced.course_event_id = b.course_event_id
+     WHERE b.id = ?
+       AND b.status = 1
+       AND IFNULL(b.on_hold, 0) = 0
+     ORDER BY ced.event_date ASC`,
+    [id]
+  );
+  return rows.map((row) => row.event_day).filter(Boolean);
+}
+
+async function getInstructorResultsPage(pool, dayParam, bookingId) {
+  const windowed = resultsDateWindow(dayParam);
+  const requested = normalizeDayParam(dayParam);
+  const eventDays = await bookingEventDays(pool, bookingId);
+  let day = windowed.day;
+  let clamped = windowed.clamped;
+  if (eventDays.length) {
+    if (eventDays.includes(requested)) {
+      day = requested;
+    } else {
+      const inWindow = eventDays.filter(
+        (eventDay) => eventDay >= windowed.min_day && eventDay <= windowed.max_day
+      );
+      day = inWindow[inWindow.length - 1] || eventDays[eventDays.length - 1];
+    }
+    clamped = false;
+  }
+  const today = windowed.today;
 
   const [locations, resultOptions, bookingRows] = await Promise.all([
     pool.query(
-      "SELECT id, location_name FROM locations WHERE status = '1' ORDER BY location_name ASC"
+      "SELECT id, location_name, loc_abb FROM locations WHERE status = '1' ORDER BY location_name ASC"
     ).then(([rows]) => rows || []),
     getResultOptions(pool),
     pool.query(
@@ -426,8 +547,9 @@ async function getInstructorResultsPage(pool, dayParam) {
        WHERE bookings.status = 1
          AND IFNULL(bookings.on_hold, 0) = 0
          AND bookings.course_event_id NOT IN (SELECT course_event_id FROM freeze)
+         ${eventDays.length ? "AND bookings.id = ?" : ""}
        ORDER BY course_event_dates.event_start_time ASC, booking_attendees.first_name ASC`,
-      [day]
+      eventDays.length ? [day, Number(bookingId)] : [day]
     ).then(([rows]) => rows || []),
   ]);
 
@@ -502,6 +624,7 @@ async function getInstructorResultsPage(pool, dayParam) {
     locationPayload.push({
       location_id: locationId,
       location_name: loc.location_name,
+      location_abbreviation: loc.loc_abb || '',
       events,
     });
   }
@@ -509,6 +632,9 @@ async function getInstructorResultsPage(pool, dayParam) {
   return {
     day,
     today,
+    min_day: windowed.min_day,
+    max_day: windowed.max_day,
+    clamped,
     day_formatted: formatDayHeading(day),
     prev_day: shiftDay(day, -1),
     next_day: shiftDay(day, 1),
@@ -521,7 +647,27 @@ async function getInstructorResultsPage(pool, dayParam) {
  * Legacy parity: saving student results in result_updates.php
  */
 async function saveInstructorResults(pool, dayParam, payload, instructorSession) {
-  const day = normalizeDayParam(dayParam || payload.day_result_save);
+  const requested = normalizeDayParam(dayParam || payload.day_result_save);
+  const windowed = resultsDateWindow(requested);
+  let day = windowed.day;
+  if (windowed.clamped) {
+    const bookingIds = Object.keys(payload.feedback || {})
+      .map((id) => Number(id))
+      .filter((id) => Number.isFinite(id) && id > 0);
+    const onCourseDay = bookingIds.length
+      ? await Promise.all(
+          bookingIds.map(async (id) => (await bookingEventDays(pool, id)).includes(requested))
+        )
+      : [];
+    if (!onCourseDay.length || onCourseDay.some((allowed) => !allowed)) {
+      const err = new Error(
+        'Results can only be updated for today and the previous 7 days'
+      );
+      err.code = 'VALIDATION';
+      throw err;
+    }
+    day = requested;
+  }
   const feedback = payload.feedback || {};
   const oldval = payload.oldval || {};
   const resultDescription = payload.result_description || {};

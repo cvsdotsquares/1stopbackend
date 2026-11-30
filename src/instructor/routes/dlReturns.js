@@ -10,6 +10,14 @@ function createInstructorDlReturnsRoutes(pool) {
 
   router.get('/', (req, res) => controller.list(req, res));
   router.get('/options', (req, res) => controller.options(req, res));
+  router.get('/next-certificate', (req, res) => controller.nextCertificate(req, res));
+  router.get('/issue-books', (req, res) => controller.issueBooks(req, res));
+  router.get('/unissued-attendees', (req, res) =>
+    controller.unissuedAttendees(req, res)
+  );
+  router.get('/booking-for-result', (req, res) =>
+    controller.bookingForResult(req, res)
+  );
   router.get('/:id', (req, res) => controller.getOne(req, res));
   router.get('/certificates/:id', (req, res) => controller.getCertificate(req, res));
   router.get('/certificates/:id/edit-context', (req, res) =>
