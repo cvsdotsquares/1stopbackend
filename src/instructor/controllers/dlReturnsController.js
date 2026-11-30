@@ -11,7 +11,8 @@ class InstructorDlReturnsController {
       err.code === 'DUPLICATE' ||
       err.code === 'NOT_FOUND' ||
       err.code === 'BOOK_LOCKED' ||
-      err.code === 'LICENCE_VALIDATION'
+      err.code === 'LICENCE_VALIDATION' ||
+      err.code === 'CONFLICT'
     ) {
       return err.message;
     }
@@ -22,6 +23,76 @@ class InstructorDlReturnsController {
    * Legacy instructor/dl_returns.php → getInstructorDLReturns:
    * unlocked On-Site books only, lowest book number first.
    */
+  async nextCertificate(req, res) {
+    try {
+      const certificate = await dlReturnsService.findNextAvailableCertificate(
+        this.pool,
+        req.query.location_id
+      );
+      if (!certificate) {
+        return res.status(404).json({
+          success: false,
+          message: 'No available certificate was found at this site.',
+        });
+      }
+      return res.json({ success: true, data: { certificate } });
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        message: this.flashMessage(err, 'Unable to find the next certificate'),
+      });
+    }
+  }
+
+  async issueBooks(req, res) {
+    try {
+      const books = await dlReturnsService.listIssueBooks(
+        this.pool,
+        req.query.location_id
+      );
+      return res.json({ success: true, data: { books } });
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        message: this.flashMessage(err, 'Unable to load certificate books'),
+      });
+    }
+  }
+
+  async bookingForResult(req, res) {
+    try {
+      const bookingId = await dlReturnsService.findBookingForResult(this.pool, req.query);
+      if (!bookingId) {
+        return res.status(404).json({
+          success: false,
+          message: 'No booking was found for this attendee on the certificate date.',
+        });
+      }
+      return res.json({ success: true, data: { booking_id: bookingId } });
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        message: this.flashMessage(err, 'Unable to find the attendee booking'),
+      });
+    }
+  }
+
+  async unissuedAttendees(req, res) {
+    try {
+      const attendees = await dlReturnsService.listUnissuedAttendees(
+        this.pool,
+        req.query.day,
+        req.query.location_id
+      );
+      return res.json({ success: true, data: { attendees } });
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        message: this.flashMessage(err, 'Unable to load attendees'),
+      });
+    }
+  }
+
   async list(req, res) {
     try {
       const query = {

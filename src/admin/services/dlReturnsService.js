@@ -222,7 +222,14 @@ async function listDlReturns(pool, query = {}) {
       MIN(dlc.certificate_no) AS min_certificate_no,
       MAX(dlc.certificate_no) AS max_certificate_no,
       GROUP_CONCAT(DATE_FORMAT(dlc.completion_date, '%d-%m-%Y') ORDER BY dlc.id) AS comp_date,
-      dl.is_locked, dl.exported_on, locations.location_name
+      dl.is_locked, dl.exported_on, locations.location_name, locations.loc_abb,
+      (
+        SELECT COUNT(*)
+        FROM dl_return_certificates c2
+        WHERE c2.dl_return_id = dl.id
+          AND TRIM(IFNULL(c2.attendee_name, '')) = ''
+          AND IFNULL(c2.certificate_voided, 'no') <> 'yes'
+      ) AS available_certificates
      ${baseFrom} ${where}
      GROUP BY dl.book_no
      ORDER BY ${query.sort === 'book_asc' ? 'ABS(dl.book_no) ASC' : 'ABS(dl.book_no) DESC'}
@@ -244,6 +251,8 @@ async function listDlReturns(pool, query = {}) {
       exported_on: r.exported_on,
       exported_on_display: formatExportedOn(r.exported_on),
       location_name: r.location_name || '',
+      location_abbreviation: r.loc_abb || '',
+      available_certificates: Number(r.available_certificates) || 0,
     })),
     pagination: {
       page,
@@ -327,7 +336,7 @@ async function getDlReturnBook(pool, id) {
 
 async function getDlFormOptions(pool, locationId) {
   const [locations] = await pool.query(
-    'SELECT id, location_name FROM locations WHERE show_in_dl_return = 1 ORDER BY location_name'
+    'SELECT id, location_name, loc_abb FROM locations WHERE show_in_dl_return = 1 ORDER BY location_name'
   );
   let courses = [];
   const locId = Number(locationId);
@@ -352,6 +361,7 @@ async function getDlFormOptions(pool, locationId) {
     locations: locations.map((r) => ({
       id: Number(r.id),
       label: r.location_name || '',
+      abbreviation: r.loc_abb || '',
     })),
     courses,
     franchises: franchises.map((r) => ({
@@ -807,6 +817,7 @@ function mapAttendeeRows(attendees) {
     const ddVal = licence ? a.attendee_name : `${a.attendee_name}_0`;
     return {
       attendee_id: Number(a.attendee_id),
+      booking_id: Number(a.booking_id) || 0,
       attendee_name: a.attendee_name || '',
       license_number: licence,
       vehicle_type: a.vehicle_type,
@@ -838,6 +849,7 @@ async function fetchAttendeesForLocationCourseDate(pool, locationId, courseId, c
   const placeholders = eventIds.map(() => '?').join(',');
   const [attendees] = await pool.query(
     `SELECT booking_attendees.id AS attendee_id,
+      bookings.id AS booking_id,
       CONCAT(booking_attendees.first_name, ' ', booking_attendees.sur_name) AS attendee_name,
       booking_attendees.license_number,
       booking_attendees.vehicle_type
@@ -1170,6 +1182,21 @@ async function updateDlCertificate(pool, id, body, session) {
   const attendeeLicence = trim(body.attendee_licence ?? body.driver_licence).toUpperCase();
   const certificateVoided = body.certificate_voided === 'yes' ? 'yes' : 'no';
   const duplicateCertificate = body.duplicate_certificate === 'yes' ? 'yes' : 'no';
+  const completionDate = toMysqlDate(body.completion_date ?? body.complition_date);
+  if (certificateVoided === 'yes' && !completionDate) {
+    const err = new Error('Date is required when a certificate is voided');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  const expectEmpty =
+    body.expect_empty === true || body.expect_empty === 1 || body.expect_empty === '1';
+  if (expectEmpty && trim(cert.attendee_name) && trim(cert.certificate_voided) !== 'yes') {
+    const err = new Error(
+      'This certificate has already been issued. Please choose another certificate number.'
+    );
+    err.code = 'CONFLICT';
+    throw err;
+  }
   let restriction = trim(body.restriction ?? body.ristriction);
   if (certificateVoided === 'yes') restriction = 'VOID';
 
@@ -1208,7 +1235,7 @@ async function updateDlCertificate(pool, id, body, session) {
      WHERE id = ?`,
     [
       courseEventId,
-      toMysqlDate(body.completion_date ?? body.complition_date),
+      completionDate,
       trim(body.start_time),
       trim(body.completion_time ?? body.complition_time),
       Number(body.duration ?? body.course_duration) || 0,
@@ -1453,6 +1480,202 @@ async function bulkMultiEditCertificates(pool, bookId, body, session) {
   return getDlReturnBook(pool, id);
 }
 
+const EMPTY_CERTIFICATE_SQL = `
+  TRIM(IFNULL(dlc.attendee_name, '')) = ''
+  AND IFNULL(dlc.certificate_voided, 'no') <> 'yes'
+`;
+
+function mapIssueCertificate(row) {
+  return {
+    certificate_id: Number(row.certificate_id),
+    certificate_no: String(row.certificate_no ?? ''),
+    book_id: Number(row.book_id),
+    book_no: String(row.book_no ?? ''),
+  };
+}
+
+async function findBookingForResult(pool, query = {}) {
+  const attendeeId = Number(query.attendee_id) || 0;
+  const day = toMysqlDate(query.day || query.completion_date);
+  const locationId = Number(query.location_id) || 0;
+  const name = trim(query.name).replace(/_0$/, '').toLowerCase();
+  const licence = trim(query.licence).toUpperCase();
+
+  if (attendeeId && day) {
+    const [rows] = await pool.query(
+      `SELECT bookings.id AS booking_id
+       FROM booking_attendees
+       JOIN bookings ON bookings.id = booking_attendees.booking_id
+       JOIN course_event_dates
+         ON course_event_dates.course_event_id = bookings.course_event_id
+        AND course_event_dates.event_date = ?
+       WHERE booking_attendees.id = ?
+         AND bookings.status = 1
+       LIMIT 1`,
+      [day, attendeeId]
+    );
+    if (rows[0]) return Number(rows[0].booking_id);
+  }
+
+  if (attendeeId) {
+    const [rows] = await pool.query(
+      'SELECT booking_id FROM booking_attendees WHERE id = ? LIMIT 1',
+      [attendeeId]
+    );
+    if (rows[0]) return Number(rows[0].booking_id) || 0;
+  }
+
+  if (day && name) {
+    const params = [day, name];
+    let sql = `SELECT bookings.id AS booking_id
+      FROM bookings
+      JOIN booking_attendees ON booking_attendees.booking_id = bookings.id
+      JOIN course_events ON course_events.id = bookings.course_event_id
+      JOIN course_event_dates
+        ON course_event_dates.course_event_id = bookings.course_event_id
+       AND course_event_dates.event_date = ?
+      WHERE bookings.status = 1
+        AND LOWER(TRIM(CONCAT(booking_attendees.first_name, ' ', booking_attendees.sur_name))) = ?`;
+    if (locationId) {
+      sql += ' AND course_events.location_id = ?';
+      params.push(locationId);
+    }
+    if (licence) {
+      sql += ' AND UPPER(TRIM(IFNULL(booking_attendees.license_number, \'\'))) = ?';
+      params.push(licence);
+    }
+    sql += ' LIMIT 1';
+    const [rows] = await pool.query(sql, params);
+    if (rows[0]) return Number(rows[0].booking_id);
+  }
+
+  return 0;
+}
+
+async function findNextAvailableCertificate(pool, locationId) {
+  const locId = Number(locationId);
+  if (!locId) {
+    const err = new Error('A location is required');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  const [rows] = await pool.query(
+    `SELECT dlc.id AS certificate_id, dlc.certificate_no, dl.id AS book_id, dl.book_no
+     FROM dl_return_certificates dlc
+     JOIN dl_returns dl ON dl.id = dlc.dl_return_id
+     WHERE IFNULL(dl.is_locked, 0) = 0
+       AND dl.certificate_status = 'On-Site'
+       AND dl.location_id = ?
+       AND ${EMPTY_CERTIFICATE_SQL}
+     ORDER BY ABS(dl.book_no) ASC, ABS(dlc.certificate_no) ASC
+     LIMIT 1`,
+    [locId]
+  );
+  return rows[0] ? mapIssueCertificate(rows[0]) : null;
+}
+
+async function listIssueBooks(pool, locationId) {
+  const locId = Number(locationId);
+  if (!locId) {
+    const err = new Error('A location is required');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  const [rows] = await pool.query(
+    `SELECT dl.id AS book_id, dl.book_no, dlc.id AS certificate_id, dlc.certificate_no
+     FROM dl_returns dl
+     JOIN dl_return_certificates dlc ON dlc.dl_return_id = dl.id
+     WHERE IFNULL(dl.is_locked, 0) = 0
+       AND dl.certificate_status = 'On-Site'
+       AND dl.location_id = ?
+       AND ${EMPTY_CERTIFICATE_SQL}
+     ORDER BY ABS(dl.book_no) ASC, ABS(dlc.certificate_no) ASC`,
+    [locId]
+  );
+  const books = [];
+  const byId = new Map();
+  for (const row of rows) {
+    const bookId = Number(row.book_id);
+    let book = byId.get(bookId);
+    if (!book) {
+      book = {
+        id: bookId,
+        book_no: String(row.book_no ?? ''),
+        certificates: [],
+      };
+      byId.set(bookId, book);
+      books.push(book);
+    }
+    book.certificates.push({
+      id: Number(row.certificate_id),
+      certificate_no: String(row.certificate_no ?? ''),
+    });
+  }
+  return books;
+}
+
+async function listUnissuedAttendees(pool, day, locationId) {
+  const locId = Number(locationId);
+  const mysqlDay = toMysqlDate(day);
+  if (!locId || !mysqlDay) {
+    const err = new Error('A location and date are required');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  const [rows] = await pool.query(
+    `SELECT booking_attendees.id AS attendee_id,
+            bookings.id AS booking_id,
+            booking_attendees.first_name,
+            booking_attendees.sur_name,
+            booking_attendees.license_number,
+            course_events.location_id,
+            bookings.course_event_id,
+            courses.course_name,
+            course_event_dates.event_start_time
+     FROM bookings
+     LEFT JOIN booking_attendees ON booking_attendees.booking_id = bookings.id
+     LEFT JOIN course_events ON course_events.id = bookings.course_event_id
+     INNER JOIN course_event_dates
+       ON course_event_dates.course_event_id = bookings.course_event_id
+      AND course_event_dates.event_date = ?
+     LEFT JOIN courses ON courses.id = bookings.course_id
+     WHERE bookings.status = 1
+       AND IFNULL(bookings.on_hold, 0) = 0
+       AND course_events.location_id = ?
+       AND courses.is_cbt = 1
+       AND bookings.course_event_id NOT IN (SELECT course_event_id FROM freeze)
+       AND booking_attendees.id IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1
+         FROM dl_return_certificates dlc
+         WHERE dlc.completion_date = ?
+           AND TRIM(IFNULL(dlc.attendee_name, '')) <> ''
+           AND (
+             dlc.attendee_id = booking_attendees.id
+             OR (
+               IFNULL(dlc.attendee_id, 0) = 0
+               AND LOWER(TRIM(dlc.attendee_name)) = LOWER(TRIM(CONCAT(booking_attendees.first_name, ' ', booking_attendees.sur_name)))
+               AND UPPER(TRIM(IFNULL(dlc.attendee_licence, ''))) = UPPER(TRIM(IFNULL(booking_attendees.license_number, '')))
+               AND TRIM(IFNULL(booking_attendees.license_number, '')) <> ''
+             )
+           )
+       )
+     ORDER BY course_event_dates.event_start_time ASC, booking_attendees.first_name ASC`,
+    [mysqlDay, locId, mysqlDay]
+  );
+  return rows.map((row) => ({
+    attendee_id: Number(row.attendee_id),
+    booking_id: Number(row.booking_id),
+    location_id: Number(row.location_id) || locId,
+    first_name: row.first_name || '',
+    sur_name: row.sur_name || '',
+    license_number: row.license_number || '',
+    course_event_id: Number(row.course_event_id) || 0,
+    course_name: row.course_name || '',
+    event_start_time: row.event_start_time || '',
+  }));
+}
+
 module.exports = {
   listDlReturns,
   getDlReturnBook,
@@ -1476,4 +1699,8 @@ module.exports = {
   lookupCertificateByNumber,
   getInstructorsForDl,
   bulkMultiEditCertificates,
+  findBookingForResult,
+  findNextAvailableCertificate,
+  listIssueBooks,
+  listUnissuedAttendees,
 };
