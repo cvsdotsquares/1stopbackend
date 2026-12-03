@@ -28,6 +28,7 @@ const {
   normalizeTypeOfBookCode,
   ADMIN_WIZARD_PAYMENT_TYPE_VALUES,
 } = require('../../utils/typeOfBook');
+const { recordBookingCreatedJourneyEvent } = require('./bookingJourneyHistoryService');
 const {
   ensureReservedBookingsForLock,
   deleteReservedBookingsForLock,
@@ -1014,6 +1015,11 @@ async function saveBookingCompleteCash(pool, bookingId, typeOfBook = 't') {
     [bookingId, paymentType, amount, now]
   );
 
+  try {
+    await recordBookingCreatedJourneyEvent(pool, bookingId);
+  } catch (err) {
+    console.error('[ADMIN][BOOKING][JOURNEY-CREATED]', err.message);
+  }
 }
 
 async function saveBookingRecord(

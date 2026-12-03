@@ -10,8 +10,18 @@ const {
   isEventDatePassed,
 } = require('./adminBookingHoldService');
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
+const { phpUnserialize } = require('../../utils/phpSerialize');
 const { assertAdminCanTakeSpaces } = require('../../utils/courseEventGroup');
 const { validateDrivingLicenceNumber } = require('../../utils/drivingLicenceValidation');
+const {
+  deriveHistoryDisplayStatus,
+  loadJourneyHistory,
+  isJourneyTableAvailable,
+  recordMoveJourneyEvent,
+  recordPaymentUpdateJourneyEvent,
+  recordBookingCreatedJourneyEvent,
+  reassignJourneyBookingId,
+} = require('./bookingJourneyHistoryService');
 
 const TBC_DATE = '0000-00-00';
 
@@ -240,10 +250,11 @@ async function getFranchiseRefConditions(pool, idParam) {
   );
   const clauses = [
     'CAST(booking_attendees.booking_id AS CHAR) = ?',
+    'CAST(booking_attendees.id AS CHAR) = ?',
     'booking_attendees.booking_ref = ?',
     "booking_attendees.booking_ref = CONCAT('1SRC', ?)",
   ];
-  const params = [idParam, idParam, idParam];
+  const params = [idParam, idParam, idParam, idParam];
   for (const row of prefixRows || []) {
     const prefix = trim(row.inv_prefix);
     if (prefix) {
@@ -280,6 +291,107 @@ async function findDeletedBookingRedirect(pool, idParam) {
     [key, `%${key}%`]
   );
   return rows?.[0]?.booking_id || null;
+}
+
+function parseDeletedBookingSnapshot(raw) {
+  if (raw == null || raw === '') return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    const parsed = phpUnserialize(String(raw));
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // fall through
+  }
+  try {
+    return JSON.parse(String(raw));
+  } catch {
+    return {};
+  }
+}
+
+async function loadDeletedBookingArchive(pool, bookingId) {
+  const id = Number(bookingId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const [rows] = await pool.query(
+    `SELECT id, booking_id, booking_ref, booking_data, created
+     FROM deleted_bookings
+     WHERE booking_id = ?
+     ORDER BY id DESC
+     LIMIT 1`,
+    [id]
+  );
+  const row = rows?.[0];
+  if (!row) return null;
+  const snapshot = parseDeletedBookingSnapshot(row.booking_data) || {};
+  return { row, snapshot };
+}
+
+async function getDeletedBookingHistory(pool, bookingId) {
+  const archive = await loadDeletedBookingArchive(pool, bookingId);
+  if (!archive) {
+    const err = new Error('Booking not found');
+    err.status = 404;
+    throw err;
+  }
+
+  const { row, snapshot } = archive;
+  const booking = snapshot.booking || {};
+  const attendee = snapshot.attendee || {};
+  const courseInfo = snapshot.course_info || {};
+
+  const resolvedBookingId = Number(row.booking_id) || Number(booking.id) || Number(bookingId);
+  const attendeeName =
+    `${trim(attendee.first_name)} ${trim(attendee.sur_name)}`.trim() ||
+    'Customer';
+  const bookingRef =
+    trim(attendee.booking_ref) || trim(row.booking_ref) || `1SRC${resolvedBookingId}`;
+  const courseAbb = trim(courseInfo.course_abb) || '';
+  const courseName = trim(courseInfo.course_name) || courseAbb || 'Course';
+  const locationName = trim(courseInfo.location) || trim(courseInfo.location_name) || '';
+
+  const [updateHistory, holdHistory] = await Promise.all([
+    loadUpdateHistory(pool, resolvedBookingId),
+    loadHoldHistoryRows(pool, resolvedBookingId),
+  ]);
+
+  const eventIds = [];
+  for (const holdRow of holdHistory) {
+    if (holdRow.from_course_event_id) eventIds.push(holdRow.from_course_event_id);
+    if (holdRow.to_course_event_id) eventIds.push(holdRow.to_course_event_id);
+  }
+  const eventLabels = await loadEventHistoryLabels(pool, eventIds);
+  const history = mergeBookingHistoryTimeline(
+    updateHistory,
+    holdHistory,
+    eventLabels
+  );
+
+  const journeyHistoryEnabled = await isJourneyTableAvailable(pool);
+  let journey = [];
+  if (journeyHistoryEnabled) {
+    journey = await loadJourneyHistory(pool, resolvedBookingId);
+  }
+  if (!journey.length && history.length) {
+    journey = legacyHistoryToJourneyEntries(history);
+  }
+
+  return {
+    booking_id: resolvedBookingId,
+    booking_ref: bookingRef,
+    attendee_name: attendeeName,
+    course_name: courseName,
+    course_abb: courseAbb,
+    location_name: locationName,
+    on_hold: false,
+    is_deleted: true,
+    display_status: 'cancelled',
+    display_status_label: 'Cancelled',
+    journey,
+    journey_history_enabled: journeyHistoryEnabled,
+    use_journey_timeline: journey.length > 0,
+    has_legacy_history: history.length > 0,
+    history,
+  };
 }
 
 async function loadBookingCore(pool, bookingId) {
@@ -584,6 +696,45 @@ function eventLabelFromMap(map, eventId) {
   return map.get(id) || `Event #${id}`;
 }
 
+function legacyActionLabel(action, type) {
+  const key = trim(type || action).toLowerCase();
+  if (key === 'moved' || key === 'move') return 'Booking Moved';
+  if (key === 'deleted') return 'Booking Cancelled';
+  if (key === 'held' || key === 'hold') return 'Booking Placed On Hold';
+  if (key === 'reinstated' || key === 'reinstate') return 'Booking Reinstated';
+  if (key === 'price_updated') return 'Payment Update';
+  return trim(action) || 'Updated';
+}
+
+function escapeHtmlText(value) {
+  return trim(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function legacyHistoryToJourneyEntries(legacyRows) {
+  return (legacyRows || []).map((row) => {
+    const fromLabel = trim(row.from_event_label);
+    const toLabel = trim(row.to_event_label);
+    return {
+      id: -Math.abs(Number(String(row.id).replace(/\D/g, '')) || 0) - 1,
+      booking_id: 0,
+      created: row.created,
+      created_label: row.created_label,
+      user_type: 'admin',
+      user_display_name: trim(row.admin_name) || 'Admin',
+      action: legacyActionLabel(row.action, row.type),
+      notes: trim(row.notes) || trim(row.status),
+      charged_refunded: '',
+      current_date_html: fromLabel ? escapeHtmlText(fromLabel) : '',
+      new_date_html: toLabel ? escapeHtmlText(toLabel) : '',
+      source: 'legacy',
+      editable: false,
+    };
+  });
+}
+
 function mergeBookingHistoryTimeline(updateHistory, holdHistory, eventLabels) {
   const usedHoldIds = new Set();
   const merged = [];
@@ -662,11 +813,7 @@ async function getBookingHistory(pool, idParam) {
   if (!attendee) {
     const deletedId = await findDeletedBookingRedirect(pool, idParam);
     if (deletedId) {
-      const err = new Error('Booking was deleted');
-      err.status = 404;
-      err.code = 'DELETED_BOOKING';
-      err.deleted_booking_id = deletedId;
-      throw err;
+      return getDeletedBookingHistory(pool, deletedId);
     }
     const err = new Error('Booking not found');
     err.status = 404;
@@ -702,6 +849,28 @@ async function getBookingHistory(pool, idParam) {
     `${trim(booking.first_name)} ${trim(booking.sur_name)}`.trim() ||
     'Customer';
 
+  const displayStatus = deriveHistoryDisplayStatus(booking);
+  const journeyHistoryEnabled = await isJourneyTableAvailable(pool);
+  let journey = [];
+  if (journeyHistoryEnabled) {
+    journey = await loadJourneyHistory(pool, bookingId);
+    if (
+      !journey.length &&
+      Number(booking.status) === 1 &&
+      Number(booking.on_hold) !== 1
+    ) {
+      try {
+        await recordBookingCreatedJourneyEvent(pool, bookingId);
+        journey = await loadJourneyHistory(pool, bookingId);
+      } catch (err) {
+        console.error('[ADMIN][BOOKINGS][HISTORY-BACKFILL-CREATED]', err.message);
+      }
+    }
+  }
+  if (!journey.length && history.length) {
+    journey = legacyHistoryToJourneyEntries(history);
+  }
+
   return {
     booking_id: bookingId,
     booking_ref: booking.booking_ref || '',
@@ -710,6 +879,12 @@ async function getBookingHistory(pool, idParam) {
     course_abb: booking.course_abb || '',
     location_name: booking.location_name || '',
     on_hold: Number(booking.on_hold) === 1,
+    display_status: displayStatus.key,
+    display_status_label: displayStatus.label,
+    journey,
+    journey_history_enabled: journeyHistoryEnabled,
+    use_journey_timeline: journey.length > 0,
+    has_legacy_history: history.length > 0,
     history,
   };
 }
@@ -1352,7 +1527,7 @@ async function updateBooking(pool, idParam, body, adminId, session) {
         `INSERT INTO booking_update_history
           (booking_id, updated_by_admin_id, type, status, created, modified)
          VALUES (?, ?, 'price_updated', 'Price updated', NOW(), NOW())`,
-        [attendeeId, adminId]
+        [booking.id, adminId]
       );
     }
 
@@ -1387,6 +1562,7 @@ async function updateBooking(pool, idParam, body, adminId, session) {
       'UPDATE booking_update_history SET booking_id = ?, modified = NOW() WHERE booking_id = ?',
       [resultBookingId, booking.id]
     );
+    await reassignJourneyBookingId(pool, booking.id, resultBookingId);
     await pool.query(
       `INSERT INTO booking_update_history
         (booking_id, updated_by_admin_id, type, status, created, modified)
@@ -1397,15 +1573,31 @@ async function updateBooking(pool, idParam, body, adminId, session) {
         `Booking moved from ${view.event.first_date_key || 'previous date'} to new event ${newEventId}`,
       ]
     );
+    await recordMoveJourneyEvent(pool, {
+      bookingId: resultBookingId,
+      adminId,
+      notes: body.history_notes ?? body.journey_notes,
+      chargedRefunded: body.history_charged_refunded ?? body.charged_refunded,
+      fromEventId: booking.course_event_id,
+      toEventId: newEventId,
+    });
   } else {
     const oldPaid = Number(booking.total_amount) - Number(booking.payment_due);
-    if (courseCost !== Number(booking.total_amount) || paymentReceived !== oldPaid) {
+  const paymentChanged =
+      courseCost !== Number(booking.total_amount) || paymentReceived !== oldPaid;
+    if (paymentChanged) {
       await pool.query(
         `INSERT INTO booking_update_history
           (booking_id, updated_by_admin_id, type, status, created, modified)
          VALUES (?, ?, 'price_updated', 'Price updated', NOW(), NOW())`,
-        [attendeeId, adminId]
+        [booking.id, adminId]
       );
+      await recordPaymentUpdateJourneyEvent(pool, {
+        bookingId: booking.id,
+        adminId,
+        courseCost,
+        paymentReceived,
+      });
     }
     await saveEditBooking(pool, booking.id, {
       payment_due: amountOutstanding,
@@ -1422,11 +1614,13 @@ async function updateBooking(pool, idParam, body, adminId, session) {
   if (body.resend_confirmation) {
     await sendAdminBookingConfirmationEmail(pool, resultBookingId, {
       resendMode: Number(body.resend_confirmation),
+      adminId,
     });
   }
   if (body.resend_confirmation_email) {
     await sendAdminBookingConfirmationEmail(pool, resultBookingId, {
       overrideEmail: trim(body.resend_confirmation_email),
+      adminId,
     });
   }
 

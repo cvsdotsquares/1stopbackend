@@ -106,6 +106,9 @@ function deriveBookingDisplayStatus(booking, { expiredPaymentLink } = {}) {
   if (Number(booking.status) === 2) {
     return 'Refunded';
   }
+  if (Number(booking.status) === 3) {
+    return 'Cancelled';
+  }
   if (Number(booking.status) === 1 && Number(booking.refundable) === 0) {
     return 'Confirmed';
   }
@@ -172,6 +175,8 @@ function buildStatusFilter(statusScr) {
       return ' AND bookings.status = 1 AND bookings.refundable = 1 ';
     case 'refunded':
       return ' AND bookings.status = 2 ';
+    case 'cancelled':
+      return ' AND bookings.status = 3 ';
     case 'in_process':
       return ' AND bookings.status = 0 ';
     default:

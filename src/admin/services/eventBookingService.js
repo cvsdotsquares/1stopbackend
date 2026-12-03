@@ -171,6 +171,15 @@ function showDepositCancellationWarning(event, dates) {
 }
 
 function deriveBookingDisplayStatus(booking) {
+  if (Number(booking.on_hold) === 1) {
+    return 'On Hold';
+  }
+  if (Number(booking.status) === 2) {
+    return 'Refunded';
+  }
+  if (Number(booking.status) === 3) {
+    return 'Cancelled';
+  }
   if (Number(booking.status) === 1 && Number(booking.refundable) === 0) {
     return 'Confirmed';
   }
@@ -347,7 +356,7 @@ async function getEventBookingPage(pool, evId, session) {
             IFNULL(bookings.on_hold, 0) AS on_hold
      FROM bookings
      INNER JOIN booking_attendees ON booking_attendees.booking_id = bookings.id
-     WHERE course_event_id = ? AND bookings.status = 1
+     WHERE course_event_id = ? AND bookings.status IN (1, 3)
      ORDER BY bookings.id ASC, booking_attendees.\`primary\` DESC, booking_attendees.id ASC`,
     [eventId]
   );

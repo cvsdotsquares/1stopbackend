@@ -49,6 +49,10 @@ const {
   reinstateBooking: reinstateBookingService,
   getReinstateOptions,
 } = require('../services/adminBookingHoldService');
+const {
+  createManualBookingNote,
+  updateJourneyEntryEditableFields,
+} = require('../services/bookingJourneyHistoryService');
 
 class BookingsController {
   constructor(pool) {
@@ -617,11 +621,15 @@ class BookingsController {
 
   async holdBooking(req, res) {
     try {
+      const body = req.body || {};
       const data = await holdBookingService(
         this.pool,
         req.params.id,
         this.getAdminId(req),
-        { notes: req.body?.notes }
+        {
+          notes: body.notes,
+          charged_refunded: body.charged_refunded,
+        }
       );
       return res.json({ success: true, data, message: data.message });
     } catch (err) {
@@ -661,6 +669,7 @@ class BookingsController {
         {
           new_event_id: body.new_event_id,
           notes: body.notes,
+          charged_refunded: body.charged_refunded,
           send_resend_confirmation: body.send_resend_confirmation,
           resend_confirmation: body.resend_confirmation,
           resend_confirmation_email: body.resend_confirmation_email,
@@ -673,6 +682,60 @@ class BookingsController {
       return res.status(status).json({
         success: false,
         message: err.message || 'Unable to reinstate booking',
+      });
+    }
+  }
+
+  async postBookingHistoryManualNote(req, res) {
+    try {
+      const body = req.body || {};
+      const entry = await createManualBookingNote(
+        this.pool,
+        req.params.id,
+        this.getAdminId(req),
+        {
+          notes: body.notes,
+          charged_refunded: body.charged_refunded,
+        }
+      );
+      return res.json({
+        success: true,
+        data: entry,
+        message: 'Manual note added to booking history',
+      });
+    } catch (err) {
+      const status = err.status || 500;
+      console.error('[ADMIN][BOOKINGS][HISTORY-MANUAL]', err.message);
+      return res.status(status).json({
+        success: false,
+        message: err.message || 'Unable to add manual history note',
+      });
+    }
+  }
+
+  async patchBookingHistoryEntry(req, res) {
+    try {
+      const body = req.body || {};
+      const entry = await updateJourneyEntryEditableFields(
+        this.pool,
+        req.params.id,
+        req.params.entryId,
+        {
+          notes: body.notes,
+          charged_refunded: body.charged_refunded,
+        }
+      );
+      return res.json({
+        success: true,
+        data: entry,
+        message: 'History entry updated',
+      });
+    } catch (err) {
+      const status = err.status || 500;
+      console.error('[ADMIN][BOOKINGS][HISTORY-PATCH]', err.message);
+      return res.status(status).json({
+        success: false,
+        message: err.message || 'Unable to update history entry',
       });
     }
   }

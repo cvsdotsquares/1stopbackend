@@ -9,6 +9,9 @@ const {
   resolveBookingBcc,
 } = require('../../utils/emailService');
 const { resolveBookingConfirmationRefSuffix } = require('../../utils/typeOfBook');
+const {
+  recordConfirmationEmailResentJourneyEvent,
+} = require('./bookingJourneyHistoryService');
 
 /** Legacy `Booking::sendBookingMail` recipient / BCC rules (edit_booking resendConf). */
 function resolveLegacyResendMailOptions({
@@ -123,7 +126,10 @@ async function sendAdminBookingConfirmationEmail(pool, bookingId, options = {}) 
     );
     const paymentType = paymentRows?.[0]?.payment_type;
 
-    const isResend = resendMode > 0 || Boolean(overrideEmail);
+    const isResend =
+      resendMode > 0 ||
+      Boolean(overrideEmail) ||
+      String(options.logType || '').toLowerCase().includes('re-sent');
     const adminBcc = resolveBookingBcc(settingsData[0]?.booking_bcc);
 
     const legacyMail = resolveLegacyResendMailOptions({
@@ -182,6 +188,23 @@ async function sendAdminBookingConfirmationEmail(pool, bookingId, options = {}) 
     console.log(
       `[ADMIN][BOOKING][EMAIL] Confirmation sent for booking ${id} (${booking.booking_ref})`
     );
+
+    if (isResend) {
+      try {
+        await recordConfirmationEmailResentJourneyEvent(connection, {
+          bookingId: id,
+          adminId: options.adminId,
+          customerEmail: attendeeEmail,
+          forwardEmail: overrideEmail,
+        });
+      } catch (journeyErr) {
+        console.error(
+          `[ADMIN][BOOKING][JOURNEY-RESEND] booking ${id}:`,
+          journeyErr.message
+        );
+      }
+    }
+
     return { sent: true, booking_ref: booking.booking_ref };
   } catch (error) {
     console.error(
