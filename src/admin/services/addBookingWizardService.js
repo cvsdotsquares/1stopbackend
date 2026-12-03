@@ -517,9 +517,7 @@ async function searchExistingCustomers(
             booking_attendees.license_number
      FROM booking_attendees_dropdown AS booking_attendees
      ${where}
-     ORDER BY booking_attendees.first_name ASC,
-              booking_attendees.sur_name ASC,
-              booking_attendees.id ASC
+     ORDER BY booking_attendees.id DESC
      LIMIT ? OFFSET ?`,
     [...params, fetchLimit, safeOffset]
   );
@@ -529,13 +527,15 @@ async function searchExistingCustomers(
   const page = list.slice(0, safeLimit);
   const seenEmails = new Set();
   const seenLicences = new Set();
-  const items = page.map((row) => {
+  const items = [];
+  for (const row of page) {
+    if (customerAlreadySeen(row, seenEmails, seenLicences)) continue;
     rememberCustomerKeys(row, seenEmails, seenLicences);
-    return {
+    items.push({
       id: row.uid,
       label: formatCustomerLabel(row),
-    };
-  });
+    });
+  }
 
   if (term && !hasMore && items.length < safeLimit) {
     const extras = await searchCustomersOutsideCards(
