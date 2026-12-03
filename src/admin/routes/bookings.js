@@ -98,6 +98,12 @@ function createBookingsRoutes(pool) {
   router.get('/:id/history', requireAdminSession, (req, res) =>
     controller.getBookingHistory(req, res)
   );
+  router.post('/:id/history/manual', requireAdminSession, (req, res) =>
+    controller.postBookingHistoryManualNote(req, res)
+  );
+  router.patch('/:id/history/:entryId', requireAdminSession, (req, res) =>
+    controller.patchBookingHistoryEntry(req, res)
+  );
   router.get('/:id/delete/mail-template', requireAdminSession, (req, res) =>
     controller.getDeleteMailTemplate(req, res)
   );

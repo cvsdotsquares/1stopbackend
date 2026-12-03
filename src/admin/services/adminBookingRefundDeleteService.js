@@ -1,13 +1,16 @@
 /**
  * F-018 — Refund & delete booking (legacy booking_refund_delete_common.php).
  */
-const { phpSerialize } = require('../../utils/phpSerialize');
 const { formatMySQLDateToDDMMYYYY } = require('../../utils/dateFormat');
 const { isEventFrozen } = require('./courseEventWizardService');
 const {
   sendAdminBookingRefundEmail,
   sendAdminBookingDeleteEmail,
 } = require('./adminBookingEmailService');
+const { recordCancelJourneyEvent } = require('./bookingJourneyHistoryService');
+
+/** Admin-cancelled bookings stay in `bookings` for list/history (legacy hard-delete removed). */
+const ADMIN_CANCELLED_BOOKING_STATUS = 3;
 
 function trim(value) {
   return value == null ? '' : String(value).trim();
@@ -300,6 +303,16 @@ async function deleteBooking(pool, bookingIdParam, adminId = 0, options = {}) {
     bookingRef = attendee.booking_ref || `1SRC${bookingId}`;
     const courseInfo = await buildCourseInfo(connection, booking);
 
+    await recordCancelJourneyEvent(connection, {
+      bookingId,
+      adminId: adminId || 0,
+      notes: trim(options.history_notes ?? options.journey_notes),
+      chargedRefunded: trim(
+        options.history_charged_refunded ?? options.charged_refunded
+      ),
+      eventId: booking.course_event_id,
+    });
+
     await restoreSeatCounts(connection, booking, attendee.vehicle_type);
 
     if (sendEmail) {
@@ -311,47 +324,29 @@ async function deleteBooking(pool, bookingIdParam, adminId = 0, options = {}) {
       };
     }
 
-    const [deleteResult] = await connection.query(
-      'DELETE FROM bookings WHERE id = ?',
-      [bookingId]
+    const now = formatTimestamp();
+    const [cancelResult] = await connection.query(
+      `UPDATE bookings
+       SET status = ?, on_hold = 0, modified = ?
+       WHERE id = ? AND status = 1`,
+      [ADMIN_CANCELLED_BOOKING_STATUS, now, bookingId]
     );
-    if (!deleteResult.affectedRows) {
-      const err = new Error('Error in deleting bookings');
+    if (!cancelResult.affectedRows) {
+      const err = new Error('Error in cancelling booking');
       err.status = 500;
       throw err;
     }
 
-    await connection.query('DELETE FROM booking_attendees WHERE booking_id = ?', [
-      bookingId,
-    ]);
-    await connection.query(
-      'DELETE FROM booking_attendees_dropdown WHERE booking_id = ?',
-      [bookingId]
-    );
     await connection.query(
       'UPDATE booking_payments SET isDelete = 1 WHERE booking_id = ?',
       [bookingId]
     );
 
-    const now = formatTimestamp();
     await connection.query(
       `INSERT INTO booking_update_history
          (booking_id, updated_by_admin_id, type, status, created, modified)
-       VALUES (?, ?, 'deleted', 'Booking deleted', ?, ?)`,
+       VALUES (?, ?, 'cancelled', 'Booking cancelled', ?, ?)`,
       [bookingId, adminId || 0, now, now]
-    );
-
-    const snapshot = phpSerialize({
-      booking,
-      attendee,
-      course_info: courseInfo,
-      deleted_via: 'admin-api',
-    });
-
-    await connection.query(
-      `INSERT INTO deleted_bookings (booking_id, booking_ref, booking_data)
-       VALUES (?, ?, ?)`,
-      [bookingId, bookingRef, snapshot]
     );
 
     await connection.commit();
@@ -366,7 +361,7 @@ async function deleteBooking(pool, bookingIdParam, adminId = 0, options = {}) {
       booking_id: bookingId,
       course_event_id: courseEventId,
       message:
-        'Booking deleted successfully and increases space availablity',
+        'Booking cancelled successfully. Space availability has been updated.',
       email_sent: emailSent,
     };
   } catch (err) {

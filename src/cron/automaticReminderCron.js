@@ -2,6 +2,9 @@ const cron = require('node-cron');
 const { transporter, getMailFrom, getMailFromAddress, getReplyTo } = require('../utils/emailService');
 const { replaceTokens } = require('../utils/tokenReplacer');
 const { formatMySQLDateToDDMMYYYY } = require('../utils/dateFormat');
+const {
+  recordReminderEmailSentJourneyEvent,
+} = require('../admin/services/bookingJourneyHistoryService');
 
 /**
  * Day-before course reminder email cron.
@@ -227,6 +230,17 @@ class AutomaticReminderCron {
           await transporter.sendMail(mailOptions);
           emailStatus = 1;
           console.log(`[REMINDER CRON] Reminder sent to ${attendeeEmail} for booking ref ${bData.booking_ref}`);
+          try {
+            await recordReminderEmailSentJourneyEvent(this.pool, {
+              bookingId: bData.booking_id,
+              customerEmail: attendeeEmail,
+            });
+          } catch (journeyErr) {
+            console.error(
+              `[REMINDER CRON] Journey history for booking #${bData.booking_id}:`,
+              journeyErr.message
+            );
+          }
         } catch (sendErr) {
           console.error(`[REMINDER CRON] Error sending reminder to ${attendeeEmail}:`, sendErr.message);
         } finally {

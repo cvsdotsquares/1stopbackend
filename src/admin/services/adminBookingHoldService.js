@@ -11,6 +11,10 @@ const {
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
 const { assertAdminCanTakeSpaces } = require('../../utils/courseEventGroup');
 const { sendAdminBookingConfirmationEmail } = require('./adminBookingEmailService');
+const {
+  recordHoldJourneyEvent,
+  recordReinstateJourneyEvent,
+} = require('./bookingJourneyHistoryService');
 
 const TBC_DATE = '0000-00-00';
 const INVALID_EVENT_DATES = new Set([TBC_DATE, '1111-11-11']);
@@ -357,6 +361,7 @@ async function holdBooking(pool, bookingIdParam, adminId = 0, options = {}) {
   }
 
   const notes = trim(options.notes);
+  const chargedRefunded = trim(options.charged_refunded);
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -411,6 +416,14 @@ async function holdBooking(pool, bookingIdParam, adminId = 0, options = {}) {
       fromEventId: booking.course_event_id,
       toEventId: booking.course_event_id,
       notes,
+    });
+
+    await recordHoldJourneyEvent(connection, {
+      bookingId,
+      adminId,
+      notes,
+      chargedRefunded,
+      eventId: booking.course_event_id,
     });
 
     await connection.commit();
@@ -561,6 +574,7 @@ async function reinstateBooking(pool, bookingIdParam, adminId = 0, options = {})
   }
 
   const notes = trim(options.notes);
+  const chargedRefunded = trim(options.charged_refunded);
   const requestedEventId = options.new_event_id
     ? Number(options.new_event_id)
     : 0;
@@ -638,6 +652,15 @@ async function reinstateBooking(pool, bookingIdParam, adminId = 0, options = {})
       notes,
     });
 
+    await recordReinstateJourneyEvent(connection, {
+      bookingId,
+      adminId,
+      notes,
+      chargedRefunded,
+      fromEventId,
+      toEventId: targetEventId,
+    });
+
     await connection.commit();
 
     let confirmationEmailSent = false;
@@ -662,7 +685,7 @@ async function reinstateBooking(pool, bookingIdParam, adminId = 0, options = {})
         const emailResult = await sendAdminBookingConfirmationEmail(
           pool,
           bookingId,
-          emailOpts
+          { ...emailOpts, adminId }
         );
         confirmationEmailSent = Boolean(emailResult?.sent);
         if (!confirmationEmailSent) {
