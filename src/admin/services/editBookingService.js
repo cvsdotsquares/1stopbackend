@@ -20,6 +20,7 @@ const {
   recordMoveJourneyEvent,
   recordPaymentUpdateJourneyEvent,
   recordBookingCreatedJourneyEvent,
+  alignBookingCreatedJourneyTimestamp,
   reassignJourneyBookingId,
 } = require('./bookingJourneyHistoryService');
 
@@ -70,6 +71,26 @@ function formatCurrency(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '£0.00';
   return `£${n.toFixed(2)}`;
+}
+
+async function loadCourseStartForEvent(pool, courseEventId) {
+  const eventId = Number(courseEventId);
+  if (!Number.isFinite(eventId) || eventId <= 0) {
+    return { course_start_date: '', course_start_label: 'TBC' };
+  }
+  const [rows] = await pool.query(
+    `SELECT MIN(ced.event_date) AS event_date
+     FROM course_event_dates ced
+     WHERE ced.course_event_id = ?
+       AND ced.event_date > '1900-01-01'
+       AND ced.event_date NOT IN ('0000-00-00', '1111-11-11')`,
+    [eventId]
+  );
+  const key = toMysqlDateKey(rows?.[0]?.event_date);
+  return {
+    course_start_date: key || '',
+    course_start_label: key ? formatLongDate(key) : 'TBC',
+  };
 }
 
 function formatLongDate(value) {
@@ -375,12 +396,18 @@ async function getDeletedBookingHistory(pool, bookingId) {
     journey = legacyHistoryToJourneyEntries(history);
   }
 
+  const courseEventId =
+    Number(booking.course_event_id) || Number(snapshot?.course_event_id) || 0;
+  const courseStart = await loadCourseStartForEvent(pool, courseEventId);
+
   return {
     booking_id: resolvedBookingId,
     booking_ref: bookingRef,
     attendee_name: attendeeName,
     course_name: courseName,
     course_abb: courseAbb,
+    course_start_date: courseStart.course_start_date,
+    course_start_label: courseStart.course_start_label,
     location_name: locationName,
     on_hold: false,
     is_deleted: true,
@@ -854,6 +881,18 @@ async function getBookingHistory(pool, idParam) {
   let journey = [];
   if (journeyHistoryEnabled) {
     journey = await loadJourneyHistory(pool, bookingId);
+    try {
+      const aligned = await alignBookingCreatedJourneyTimestamp(
+        pool,
+        bookingId,
+        booking.booking_created
+      );
+      if (aligned) {
+        journey = await loadJourneyHistory(pool, bookingId);
+      }
+    } catch (alignErr) {
+      console.error('[ADMIN][BOOKINGS][HISTORY-ALIGN-CREATED]', alignErr.message);
+    }
     if (
       !journey.length &&
       Number(booking.status) === 1 &&
@@ -871,12 +910,16 @@ async function getBookingHistory(pool, idParam) {
     journey = legacyHistoryToJourneyEntries(history);
   }
 
+  const courseStart = await loadCourseStartForEvent(pool, booking.course_event_id);
+
   return {
     booking_id: bookingId,
     booking_ref: booking.booking_ref || '',
     attendee_name: attendeeName,
     course_name: booking.course_name || '',
     course_abb: booking.course_abb || '',
+    course_start_date: courseStart.course_start_date,
+    course_start_label: courseStart.course_start_label,
     location_name: booking.location_name || '',
     on_hold: Number(booking.on_hold) === 1,
     display_status: displayStatus.key,
@@ -1597,6 +1640,7 @@ async function updateBooking(pool, idParam, body, adminId, session) {
         adminId,
         courseCost,
         paymentReceived,
+        typeOfBook: booking.type_of_book,
       });
     }
     await saveEditBooking(pool, booking.id, {
@@ -1611,15 +1655,12 @@ async function updateBooking(pool, idParam, body, adminId, session) {
     });
   }
 
-  if (body.resend_confirmation) {
+  const resendMode = Number(body.resend_confirmation) || 0;
+  const forwardEmail = trim(body.resend_confirmation_email);
+  if (resendMode > 0 || forwardEmail) {
     await sendAdminBookingConfirmationEmail(pool, resultBookingId, {
-      resendMode: Number(body.resend_confirmation),
-      adminId,
-    });
-  }
-  if (body.resend_confirmation_email) {
-    await sendAdminBookingConfirmationEmail(pool, resultBookingId, {
-      overrideEmail: trim(body.resend_confirmation_email),
+      resendMode,
+      overrideEmail: forwardEmail,
       adminId,
     });
   }
