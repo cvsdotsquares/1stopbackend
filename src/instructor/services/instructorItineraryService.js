@@ -1,6 +1,10 @@
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
 const { getVehicleHeaderStatus } = require('../../admin/services/headerService');
 const { sendAdminBookingFeedbackEmail } = require('../../admin/services/adminBookingEmailService');
+const {
+  recordResultUpdatedJourneyEvent,
+  loadItineraryResultLabel,
+} = require('../../admin/services/bookingJourneyHistoryService');
 const { validateDrivingLicenceNumber } = require('../../utils/drivingLicenceValidation');
 
 const VEHICLE_TYPE_LABELS = {
@@ -735,6 +739,15 @@ async function saveInstructorResults(pool, dayParam, payload, instructorSession)
           sql += ' WHERE id = ?';
           params.push(existing.id);
           await connection.query(sql, params);
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'instructor',
+            userDisplayName: instructorName,
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         } else {
           await connection.query(
             `INSERT INTO student_daily_report
@@ -751,6 +764,15 @@ async function saveInstructorResults(pool, dayParam, payload, instructorSession)
               instructorId,
             ]
           );
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'instructor',
+            userDisplayName: instructorName,
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         }
 
         // Send feedback email if passed and course has send_feedback_mail enabled
@@ -783,6 +805,15 @@ async function saveInstructorResults(pool, dayParam, payload, instructorSession)
              WHERE id = ?`,
             [encodedDescription, instructorId, instructorName, instructorId, existing.id]
           );
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'instructor',
+            userDisplayName: instructorName,
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         }
       }
     }

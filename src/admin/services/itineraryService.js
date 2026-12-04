@@ -4,6 +4,10 @@
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
 const { getVehicleHeaderStatus } = require('./headerService');
 const { sendAdminBookingFeedbackEmail } = require('./adminBookingEmailService');
+const {
+  recordResultUpdatedJourneyEvent,
+  loadItineraryResultLabel,
+} = require('./bookingJourneyHistoryService');
 
 const VEHICLE_TYPE_LABELS = {
   0: 'Manual',
@@ -484,6 +488,15 @@ async function saveStudentResults(pool, dayParam, payload, adminSession) {
           sql += ' WHERE id = ?';
           params.push(existing.id);
           await connection.query(sql, params);
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'admin',
+            userDisplayName: adminName || 'Admin',
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         } else if (reportValue || encodedDescription) {
           await connection.query(
             `INSERT INTO student_daily_report
@@ -500,6 +513,15 @@ async function saveStudentResults(pool, dayParam, payload, adminSession) {
               adminId,
             ]
           );
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'admin',
+            userDisplayName: adminName || 'Admin',
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         }
 
         if (
@@ -531,6 +553,15 @@ async function saveStudentResults(pool, dayParam, payload, adminSession) {
              WHERE id = ?`,
             [encodedDescription, adminName, adminId, existing.id]
           );
+          const resultLabel = await loadItineraryResultLabel(connection, reportValue);
+          await recordResultUpdatedJourneyEvent(connection, {
+            bookingId,
+            userType: 'admin',
+            userDisplayName: adminName || 'Admin',
+            reportDay: day,
+            resultOptionLabel: resultLabel,
+            resultDescription: descriptionRaw,
+          });
         }
       }
     }

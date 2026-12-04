@@ -2,6 +2,7 @@
  * Canonical booking journey / view-history timeline (additive; legacy tables unchanged).
  */
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
+const { getTypeOfBookLabel } = require('../../utils/typeOfBook');
 
 const JOURNEY_ACTIONS = {
   BOOKING_CREATED: 'Booking Created',
@@ -88,6 +89,23 @@ function formatCourseDateLine(eventDate, locationName, startTime) {
   return `${line1}<br/> ${line2}`;
 }
 
+function toMysqlDateTimeString(value) {
+  if (value == null || value === '') return '';
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
+  }
+  const raw = trim(value);
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(raw)) {
+    return raw.slice(0, 10) + ' ' + raw.slice(11, 19).replace('T', ' ');
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function formatHistoryTimestamp(value) {
   if (!value) return '';
   const d = new Date(value);
@@ -102,16 +120,22 @@ function formatCurrency(value) {
   return `£${n.toFixed(2)}`;
 }
 
-function formatPaymentChargedRefunded(courseCost, paymentReceived) {
+function paymentTypeSuffix(typeOfBookCode) {
+  const label = trim(getTypeOfBookLabel(typeOfBookCode));
+  return label ? ` by ${label}` : '';
+}
+
+function formatPaymentChargedRefunded(courseCost, paymentReceived, typeOfBookCode) {
   const cost = Number(courseCost);
   const paid = Number(paymentReceived);
   if (!Number.isFinite(cost) || !Number.isFinite(paid)) return '';
+  const byType = paymentTypeSuffix(typeOfBookCode);
   const outstanding = Math.max(0, cost - paid);
   if (outstanding <= 0.005) {
-    return `${formatCurrency(paid)} - Fully Paid`;
+    return `${formatCurrency(paid)} - Fully Paid${byType}`;
   }
   return (
-    `Paid So Far ${formatCurrency(paid)} / ${formatCurrency(cost)}` +
+    `Paid So Far ${formatCurrency(paid)} / ${formatCurrency(cost)}${byType}` +
     `<br/>${formatCurrency(outstanding)} Balance Outstanding`
   );
 }
@@ -195,6 +219,8 @@ async function recordBookingJourneyEvent(connection, payload) {
   if (!action) throw httpError('Journey history action is required');
 
   const now = getCurrentMysqlDateTime();
+  const createdAt = toMysqlDateTimeString(payload.createdAt) || now;
+  const modifiedAt = toMysqlDateTimeString(payload.modifiedAt) || createdAt;
   let metaJson = null;
   if (payload.meta != null) {
     try {
@@ -220,8 +246,8 @@ async function recordBookingJourneyEvent(connection, payload) {
       trim(payload.newDateHtml),
       metaJson,
       trim(payload.source) || 'auto',
-      now,
-      now,
+      createdAt,
+      modifiedAt,
     ]
   );
   return result.insertId;
@@ -385,16 +411,29 @@ async function recordPaymentUpdateJourneyEvent(connection, {
   adminId,
   courseCost,
   paymentReceived,
+  typeOfBook,
 }) {
   const available = await isJourneyTableAvailable(connection);
   if (!available) return;
   const adminName = await loadAdminDisplayName(connection, adminId);
+  let typeCode = typeOfBook;
+  if (typeCode == null || typeCode === '') {
+    const [rows] = await connection.query(
+      'SELECT type_of_book FROM bookings WHERE id = ? LIMIT 1',
+      [Number(bookingId)]
+    );
+    typeCode = rows?.[0]?.type_of_book;
+  }
   await recordBookingJourneyEvent(connection, {
     bookingId,
     userType: 'admin',
     userDisplayName: adminName,
     action: JOURNEY_ACTIONS.PAYMENT_UPDATE,
-    chargedRefunded: formatPaymentChargedRefunded(courseCost, paymentReceived),
+    chargedRefunded: formatPaymentChargedRefunded(
+      courseCost,
+      paymentReceived,
+      typeCode
+    ),
   });
 }
 
@@ -407,6 +446,8 @@ async function loadBookingSnapshotForJourney(connection, bookingId) {
             bookings.admin_payment_received,
             bookings.booking_made_by,
             bookings.booking_made_by_id,
+            bookings.type_of_book,
+            bookings.created AS booking_created,
             booking_attendees.email
      FROM bookings
      JOIN booking_attendees ON booking_attendees.booking_id = bookings.id
@@ -463,9 +504,9 @@ async function recordConfirmationEmailResentJourneyEvent(connection, {
   const fwd = trim(forwardEmail);
   let notes = 'Booking confirmation email was re-sent';
   if (fwd && cust) {
-    notes = `Booking confirmation email was re-sent to ${cust} / ${fwd}`;
+    notes = `Booking confirmation email was re-sent to ${cust} and forwarded to ${fwd}`;
   } else if (fwd) {
-    notes = `Booking confirmation email was re-sent to ${fwd}`;
+    notes = `Booking confirmation email was forwarded to ${fwd}`;
   } else if (cust) {
     notes = `Booking confirmation email was re-sent to ${cust}`;
   }
@@ -513,15 +554,104 @@ async function recordBookingCreatedJourneyEvent(connection, bookingId) {
     snapshot.course_event_id
   );
 
+  const bookingCreatedAt = toMysqlDateTimeString(snapshot.booking_created);
+
   await recordBookingJourneyEvent(connection, {
     bookingId,
     userType,
     userDisplayName,
     action: JOURNEY_ACTIONS.BOOKING_CREATED,
     notes,
-    chargedRefunded: formatPaymentChargedRefunded(courseCost, paymentReceived),
+    chargedRefunded: formatPaymentChargedRefunded(
+      courseCost,
+      paymentReceived,
+      snapshot.type_of_book
+    ),
     currentDateHtml,
+    createdAt: bookingCreatedAt || undefined,
+    modifiedAt: bookingCreatedAt || undefined,
     meta: { course_event_id: Number(snapshot.course_event_id) },
+  });
+}
+
+/**
+ * Correct "Booking Created" journey rows backfilled with NOW() instead of bookings.created.
+ */
+async function alignBookingCreatedJourneyTimestamp(connection, bookingId, bookingCreated) {
+  const bookingAt = toMysqlDateTimeString(bookingCreated);
+  if (!bookingAt) return false;
+
+  const [rows] = await connection.query(
+    `SELECT id, created FROM booking_journey_history
+     WHERE booking_id = ? AND action = ?
+     ORDER BY id ASC
+     LIMIT 1`,
+    [Number(bookingId), JOURNEY_ACTIONS.BOOKING_CREATED]
+  );
+  const row = rows?.[0];
+  if (!row) return false;
+
+  const journeyAt = toMysqlDateTimeString(row.created);
+  if (!journeyAt) return false;
+
+  const bookingMs = new Date(bookingAt.replace(' ', 'T')).getTime();
+  const journeyMs = new Date(journeyAt.replace(' ', 'T')).getTime();
+  if (!Number.isFinite(bookingMs) || !Number.isFinite(journeyMs)) return false;
+
+  const driftMs = journeyMs - bookingMs;
+  if (driftMs <= 5 * 60 * 1000) return false;
+
+  await connection.query(
+    `UPDATE booking_journey_history SET created = ?, modified = ? WHERE id = ?`,
+    [bookingAt, bookingAt, row.id]
+  );
+  return true;
+}
+
+async function loadItineraryResultLabel(connection, reportValue) {
+  const id = Number(reportValue);
+  if (!Number.isFinite(id) || id <= 0) return '';
+  const [rows] = await connection.query(
+    'SELECT `option` FROM itinary_result_options WHERE id = ? LIMIT 1',
+    [id]
+  );
+  return trim(rows?.[0]?.option);
+}
+
+async function recordResultUpdatedJourneyEvent(connection, {
+  bookingId,
+  userType = 'admin',
+  userDisplayName,
+  reportDay,
+  resultOptionLabel,
+  resultDescription = '',
+}) {
+  const available = await isJourneyTableAvailable(connection);
+  if (!available) return;
+
+  const bid = Number(bookingId);
+  if (!Number.isFinite(bid) || bid <= 0) return;
+
+  const ut = trim(userType).toLowerCase();
+  const safeUserType = USER_TYPES.has(ut) ? ut : 'admin';
+  const name = trim(userDisplayName) || (safeUserType === 'instructor' ? 'Instructor' : 'Admin');
+
+  const resultLabel = trim(resultOptionLabel);
+  const desc = trim(resultDescription);
+  const dayKey = toMysqlDateKey(reportDay);
+  const parts = [];
+  if (resultLabel) parts.push(`Result: ${resultLabel}`);
+  if (desc) parts.push(desc);
+  if (dayKey) parts.push(`(course day ${dayKey})`);
+  const notes = parts.length ? parts.join(' — ') : 'Course result updated';
+
+  await recordBookingJourneyEvent(connection, {
+    bookingId: bid,
+    userType: safeUserType,
+    userDisplayName: name,
+    action: JOURNEY_ACTIONS.RESULT_UPDATED,
+    notes,
+    meta: { report_day: dayKey, result: resultLabel },
   });
 }
 
@@ -595,7 +725,10 @@ module.exports = {
   recordMoveJourneyEvent,
   recordPaymentUpdateJourneyEvent,
   recordBookingCreatedJourneyEvent,
+  alignBookingCreatedJourneyTimestamp,
   recordConfirmationEmailResentJourneyEvent,
+  recordResultUpdatedJourneyEvent,
+  loadItineraryResultLabel,
   recordReminderEmailSentJourneyEvent,
   reassignJourneyBookingId,
   updateJourneyEntryEditableFields,
