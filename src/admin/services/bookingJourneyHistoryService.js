@@ -120,6 +120,34 @@ function formatCurrency(value) {
   return `£${n.toFixed(2)}`;
 }
 
+function escapeHtmlText(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatMultilineNoteHtml(value) {
+  const raw = trim(value);
+  if (!raw) return '';
+  return escapeHtmlText(raw.replace(/\r\n/g, '\n'))
+    .split('\n')
+    .join('<br/>');
+}
+
+function formatResultUpdateNotes(resultOptionLabel, resultDescription) {
+  const parts = [];
+  const resultLabel = trim(resultOptionLabel);
+  if (resultLabel) {
+    parts.push(`Result: ${escapeHtmlText(resultLabel)}`);
+  }
+  const descHtml = formatMultilineNoteHtml(resultDescription);
+  if (descHtml) parts.push(descHtml);
+  if (!parts.length) return 'Course result updated';
+  return parts.join('<br/>');
+}
+
 function paymentTypeSuffix(typeOfBookCode) {
   const label = trim(getTypeOfBookLabel(typeOfBookCode));
   return label ? ` by ${label}` : '';
@@ -503,10 +531,8 @@ async function recordConfirmationEmailResentJourneyEvent(connection, {
   const cust = trim(customerEmail);
   const fwd = trim(forwardEmail);
   let notes = 'Booking confirmation email was re-sent';
-  if (fwd && cust) {
-    notes = `Booking confirmation email was re-sent to ${cust} and forwarded to ${fwd}`;
-  } else if (fwd) {
-    notes = `Booking confirmation email was forwarded to ${fwd}`;
+  if (fwd) {
+    notes = `Booking confirmation email forwarded to ${fwd}`;
   } else if (cust) {
     notes = `Booking confirmation email was re-sent to ${cust}`;
   }
@@ -637,13 +663,8 @@ async function recordResultUpdatedJourneyEvent(connection, {
   const name = trim(userDisplayName) || (safeUserType === 'instructor' ? 'Instructor' : 'Admin');
 
   const resultLabel = trim(resultOptionLabel);
-  const desc = trim(resultDescription);
   const dayKey = toMysqlDateKey(reportDay);
-  const parts = [];
-  if (resultLabel) parts.push(`Result: ${resultLabel}`);
-  if (desc) parts.push(desc);
-  if (dayKey) parts.push(`(course day ${dayKey})`);
-  const notes = parts.length ? parts.join(' — ') : 'Course result updated';
+  const notes = formatResultUpdateNotes(resultLabel, resultDescription);
 
   await recordBookingJourneyEvent(connection, {
     bookingId: bid,
