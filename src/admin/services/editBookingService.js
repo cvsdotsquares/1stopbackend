@@ -1416,7 +1416,15 @@ async function updateBooking(pool, idParam, body, adminId, session) {
 
   const resendModeEarly = Number(body.resend_confirmation) || 0;
   const forwardEmailEarly = trim(body.resend_confirmation_email);
-  const wantsResendConfirmation = resendModeEarly > 0 || Boolean(forwardEmailEarly);
+  const resendConfirmationRequested =
+    body.resend_confirmation_requested === true ||
+    body.resend_confirmation_requested === 'true' ||
+    body.resend_confirmation_requested === 1 ||
+    body.resend_confirmation_requested === '1';
+  const wantsResendConfirmation =
+    resendModeEarly > 0 ||
+    Boolean(forwardEmailEarly) ||
+    resendConfirmationRequested;
   const blacklistResendConfirmed =
     body.blacklist_resend_confirmed === true ||
     body.blacklist_resend_confirmed === 'true' ||
@@ -1424,7 +1432,7 @@ async function updateBooking(pool, idParam, body, adminId, session) {
     body.blacklist_resend_confirmed === '1';
 
   const blackData = await checkBlacklisted(pool, body.license_number);
-  if (blackData && !(wantsResendConfirmation && blacklistResendConfirmed)) {
+  if (blackData && !blacklistResendConfirmed) {
     if (session) {
       session.blacklisted = { status: 1, data: { 0: blackData } };
     }
