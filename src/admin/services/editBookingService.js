@@ -12,7 +12,10 @@ const {
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
 const { phpUnserialize } = require('../../utils/phpSerialize');
 const { assertAdminCanTakeSpaces } = require('../../utils/courseEventGroup');
-const { validateDrivingLicenceNumber } = require('../../utils/drivingLicenceValidation');
+const {
+  validateDrivingLicenceNumber,
+  normalizeDrivingLicence,
+} = require('../../utils/drivingLicenceValidation');
 const {
   deriveHistoryDisplayStatus,
   loadJourneyHistory,
@@ -1206,6 +1209,9 @@ async function getEditBookingForm(pool, idParam, { newEventId } = {}) {
     booking.course_event_id
   );
   const licenceTypes = await getLicenceTypes(pool);
+  const licenseBlacklisted = Boolean(
+    await checkBlacklisted(pool, booking.license_number)
+  );
 
   return {
     ...view,
@@ -1231,12 +1237,13 @@ async function getEditBookingForm(pool, idParam, { newEventId } = {}) {
         is_multi_day: dateEntries.filter((d) => !d.is_tbc).length > 1,
       },
       vehicle_type_warning: !vtypeTrue && newEventId,
+      license_blacklisted: licenseBlacklisted,
     },
   };
 }
 
 async function checkBlacklisted(pool, licenseNumber) {
-  const license = trim(licenseNumber);
+  const license = normalizeDrivingLicence(licenseNumber);
   if (!license) return null;
   const [rows] = await pool.query(
     `SELECT * FROM booking_attendees_dropdown
@@ -1407,13 +1414,32 @@ async function updateBooking(pool, idParam, body, adminId, session) {
     throw err;
   }
 
+  const resendModeEarly = Number(body.resend_confirmation) || 0;
+  const forwardEmailEarly = trim(body.resend_confirmation_email);
+  const resendConfirmationRequested =
+    body.resend_confirmation_requested === true ||
+    body.resend_confirmation_requested === 'true' ||
+    body.resend_confirmation_requested === 1 ||
+    body.resend_confirmation_requested === '1';
+  const wantsResendConfirmation =
+    resendModeEarly > 0 ||
+    Boolean(forwardEmailEarly) ||
+    resendConfirmationRequested;
+  const blacklistResendConfirmed =
+    body.blacklist_resend_confirmed === true ||
+    body.blacklist_resend_confirmed === 'true' ||
+    body.blacklist_resend_confirmed === 1 ||
+    body.blacklist_resend_confirmed === '1';
+
   const blackData = await checkBlacklisted(pool, body.license_number);
-  if (blackData) {
+  if (blackData && !blacklistResendConfirmed) {
     if (session) {
       session.blacklisted = { status: 1, data: { 0: blackData } };
     }
     const err = new Error(
-      'There has been a problem with your booking. Please contact our office for more information.'
+      wantsResendConfirmation
+        ? 'This driving licence is blocked. Confirm to proceed if you still want to resend the booking confirmation.'
+        : 'There has been a problem with your booking. Please contact our office for more information.'
     );
     err.status = 400;
     err.code = 'BLACKLISTED';
