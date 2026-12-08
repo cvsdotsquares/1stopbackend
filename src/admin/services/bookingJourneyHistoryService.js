@@ -136,6 +136,24 @@ function formatMultilineNoteHtml(value) {
     .join('<br/>');
 }
 
+/** Notes / charged-refunded fields entered by admins (plain text or textarea newlines). */
+function formatJourneyEditableFieldHtml(value) {
+  return formatMultilineNoteHtml(value);
+}
+
+function looksLikeStoredJourneyHtml(value) {
+  return /<\s*\/?[a-z][^>]*>/i.test(trim(value));
+}
+
+/** Display/API shape for notes & charged/refunded (upgrade legacy plain newlines). */
+function normalizeJourneyEditableFieldForApi(value) {
+  const raw = trim(value);
+  if (!raw) return '';
+  if (looksLikeStoredJourneyHtml(raw)) return raw;
+  if (/\r\n|\r|\n/.test(raw)) return formatMultilineNoteHtml(raw);
+  return raw;
+}
+
 function formatResultUpdateNotes(resultOptionLabel, resultDescription) {
   const parts = [];
   const resultLabel = trim(resultOptionLabel);
@@ -225,8 +243,8 @@ function mapRowToApi(row) {
     user_type: trim(row.user_type) || 'admin',
     user_display_name: trim(row.user_display_name) || 'Admin',
     action: trim(row.action),
-    notes: trim(row.notes),
-    charged_refunded: trim(row.charged_refunded),
+    notes: normalizeJourneyEditableFieldForApi(row.notes),
+    charged_refunded: normalizeJourneyEditableFieldForApi(row.charged_refunded),
     current_date_html: trim(row.current_date_html),
     new_date_html: trim(row.new_date_html),
     source: trim(row.source) || 'auto',
@@ -328,7 +346,13 @@ async function updateJourneyEntryEditableFields(
     `UPDATE booking_journey_history
      SET notes = ?, charged_refunded = ?, modified = ?
      WHERE id = ? AND booking_id = ?`,
-    [trim(notes), trim(chargedRefunded), now, id, bid]
+    [
+      formatJourneyEditableFieldHtml(notes),
+      formatJourneyEditableFieldHtml(chargedRefunded),
+      now,
+      id,
+      bid,
+    ]
   );
   if (!result.affectedRows) throw httpError('History entry not found', 404);
   const [rows] = await pool.query(
@@ -354,8 +378,8 @@ async function createManualBookingNote(pool, bookingId, adminId, { notes, charge
       userType: 'admin',
       userDisplayName: adminName,
       action: JOURNEY_ACTIONS.BOOKING_NOTE,
-      notes: trim(notes),
-      chargedRefunded: trim(charged_refunded),
+      notes: formatJourneyEditableFieldHtml(notes),
+      chargedRefunded: formatJourneyEditableFieldHtml(charged_refunded),
       source: 'manual',
     });
     await connection.commit();
@@ -399,8 +423,8 @@ async function recordHoldJourneyEvent(connection, {
     userType: 'admin',
     userDisplayName: adminName,
     action: JOURNEY_ACTIONS.BOOKING_PLACED_ON_HOLD,
-    notes: trim(notes),
-    chargedRefunded: trim(chargedRefunded),
+    notes: formatJourneyEditableFieldHtml(notes),
+    chargedRefunded: formatJourneyEditableFieldHtml(chargedRefunded),
     currentDateHtml,
     meta: { course_event_id: Number(eventId) },
   });
@@ -426,8 +450,8 @@ async function recordMoveJourneyEvent(connection, {
     userType: 'admin',
     userDisplayName: adminName,
     action: JOURNEY_ACTIONS.BOOKING_MOVED,
-    notes: trim(notes),
-    chargedRefunded: trim(chargedRefunded),
+    notes: formatJourneyEditableFieldHtml(notes),
+    chargedRefunded: formatJourneyEditableFieldHtml(chargedRefunded),
     currentDateHtml,
     newDateHtml,
     meta: { from_event_id: fromId, to_event_id: toId },
@@ -696,8 +720,8 @@ async function recordReinstateJourneyEvent(connection, {
     userType: 'admin',
     userDisplayName: adminName,
     action: JOURNEY_ACTIONS.BOOKING_REINSTATED,
-    notes: trim(notes),
-    chargedRefunded: trim(chargedRefunded),
+    notes: formatJourneyEditableFieldHtml(notes),
+    chargedRefunded: formatJourneyEditableFieldHtml(chargedRefunded),
     currentDateHtml,
     newDateHtml,
     meta: { from_event_id: fromId, to_event_id: toId },
@@ -723,8 +747,8 @@ async function recordCancelJourneyEvent(connection, {
     userType: 'admin',
     userDisplayName: adminName,
     action: JOURNEY_ACTIONS.BOOKING_CANCELLED,
-    notes: trim(notes),
-    chargedRefunded: trim(chargedRefunded),
+    notes: formatJourneyEditableFieldHtml(notes),
+    chargedRefunded: formatJourneyEditableFieldHtml(chargedRefunded),
     currentDateHtml,
     meta: { course_event_id: eventKey },
   });
@@ -754,4 +778,6 @@ module.exports = {
   reassignJourneyBookingId,
   updateJourneyEntryEditableFields,
   createManualBookingNote,
+  normalizeJourneyEditableFieldForApi,
+  formatJourneyEditableFieldHtml,
 };
