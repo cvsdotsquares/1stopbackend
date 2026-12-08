@@ -25,6 +25,7 @@ const {
   recordBookingCreatedJourneyEvent,
   alignBookingCreatedJourneyTimestamp,
   reassignJourneyBookingId,
+  normalizeJourneyEditableFieldForApi,
 } = require('./bookingJourneyHistoryService');
 
 const TBC_DATE = '0000-00-00';
@@ -755,7 +756,9 @@ function legacyHistoryToJourneyEntries(legacyRows) {
       user_type: 'admin',
       user_display_name: trim(row.admin_name) || 'Admin',
       action: legacyActionLabel(row.action, row.type),
-      notes: trim(row.notes) || trim(row.status),
+      notes: normalizeJourneyEditableFieldForApi(
+        trim(row.notes) || trim(row.status)
+      ),
       charged_refunded: '',
       current_date_html: fromLabel ? escapeHtmlText(fromLabel) : '',
       new_date_html: toLabel ? escapeHtmlText(toLabel) : '',

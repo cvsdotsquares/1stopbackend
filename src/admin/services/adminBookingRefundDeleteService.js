@@ -306,10 +306,9 @@ async function deleteBooking(pool, bookingIdParam, adminId = 0, options = {}) {
     await recordCancelJourneyEvent(connection, {
       bookingId,
       adminId: adminId || 0,
-      notes: trim(options.history_notes ?? options.journey_notes),
-      chargedRefunded: trim(
-        options.history_charged_refunded ?? options.charged_refunded
-      ),
+      notes: options.history_notes ?? options.journey_notes,
+      chargedRefunded:
+        options.history_charged_refunded ?? options.charged_refunded,
       eventId: booking.course_event_id,
     });
 
