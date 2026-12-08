@@ -1,11 +1,15 @@
 const { getCurrentMysqlDateTime } = require('../../utils/dateFormat');
-const { getVehicleHeaderStatus } = require('../../admin/services/headerService');
+const {
+  getVehicleHeaderStatus,
+  getCbtCertificatesAvailability,
+} = require('../../admin/services/headerService');
 const { sendAdminBookingFeedbackEmail } = require('../../admin/services/adminBookingEmailService');
 const {
   recordResultUpdatedJourneyEvent,
   loadItineraryResultLabel,
 } = require('../../admin/services/bookingJourneyHistoryService');
 const { validateDrivingLicenceNumber } = require('../../utils/drivingLicenceValidation');
+const { validateUkDateOfBirth } = require('../../utils/ukDateValidation');
 
 const VEHICLE_TYPE_LABELS = {
   0: 'Manual',
@@ -178,6 +182,24 @@ function formatTimeLabel(value) {
   return `${hour12}:${m || '00'}${suffix}`;
 }
 
+function formatUkDateFromKey(dayKey) {
+  if (!dayKey || dayKey.startsWith('0000')) return '';
+  const [y, m, d] = dayKey.split('-');
+  if (!y || !m || !d) return dayKey;
+  return `${d}/${m}/${y}`;
+}
+
+function computeAgeOnDate(dateOfBirth, asOfDay) {
+  const dobKey = toMysqlDateKey(dateOfBirth);
+  if (!dobKey || dobKey.startsWith('0000')) return null;
+  const [dy, dm, dd] = dobKey.split('-').map(Number);
+  const [ay, am, ad] = asOfDay.split('-').map(Number);
+  if (![dy, dm, dd, ay, am, ad].every(Number.isFinite)) return null;
+  let age = ay - dy;
+  if (am < dm || (am === dm && ad < dd)) age -= 1;
+  return age;
+}
+
 function resultFeedKey(bookingId, day) {
   const d = new Date(`${day}T12:00:00`);
   const dayPart = String(d.getDate()).padStart(2, '0');
@@ -246,17 +268,27 @@ async function getEventItineraryMeta(pool, eventId, day) {
   let eventStartTime = '';
   let eventEndTime = '';
   let lastDate = '';
-  let idx = 0;
-  for (const row of dateRows || []) {
-    idx += 1;
+  const schedule = (dateRows || []).map((row, index) => {
     const dateKey = toMysqlDateKey(row.event_date);
-    lastDate = dateKey;
+    const start = row.event_start_time || '';
+    const end = row.event_end_time || '';
     if (dateKey === day) {
-      dayNumber = idx;
-      eventStartTime = row.event_start_time || '';
-      eventEndTime = row.event_end_time || '';
+      dayNumber = index + 1;
+      eventStartTime = start;
+      eventEndTime = end;
     }
-  }
+    lastDate = dateKey || lastDate;
+    return {
+      day_number: index + 1,
+      event_date: dateKey,
+      event_date_label: formatUkDateFromKey(dateKey),
+      event_start_time: start,
+      event_end_time: end,
+      event_start_label: formatTimeLabel(start),
+      event_end_label: formatTimeLabel(end),
+      is_today: dateKey === day,
+    };
+  });
 
   return {
     event_type: eventType,
@@ -266,6 +298,7 @@ async function getEventItineraryMeta(pool, eventId, day) {
     event_start_label: formatTimeLabel(eventStartTime),
     event_end_label: formatTimeLabel(eventEndTime),
     last_event_date: lastDate,
+    schedule,
   };
 }
 
@@ -357,7 +390,7 @@ async function getBookingEventDates(connection, bookingId) {
 async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
   const day = normalizeDayParam(dayParam);
 
-  const [locations, dayNote, bookingRows] = await Promise.all([
+  const [locations, dayNote, bookingRows, certAvailability] = await Promise.all([
     pool.query(
       "SELECT id, location_name, loc_abb FROM locations WHERE status = '1' ORDER BY location_name ASC"
     ).then(([rows]) => rows || []),
@@ -370,6 +403,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
               booking_attendees.admin_notes, booking_attendees.notes, booking_attendees.email,
               booking_attendees.id AS attendee_row_id,
               booking_attendees.vehicle_type, booking_attendees.license_number,
+              booking_attendees.date_of_birth,
               courses.course_name, courses.is_cbt, courses.send_feedback_mail,
               course_events.course_id AS course_event_course_id,
               course_event_dates.event_start_time
@@ -385,7 +419,13 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
        ORDER BY course_event_dates.event_start_time ASC, booking_attendees.first_name ASC`,
       [day]
     ).then(([rows]) => rows || []),
+    getCbtCertificatesAvailability(pool),
   ]);
+
+  const certBySiteKey = new Map();
+  for (const row of certAvailability || []) {
+    certBySiteKey.set(trim(row.location_name).toLowerCase(), row);
+  }
 
   const grouped = new Map();
   for (const row of bookingRows) {
@@ -442,6 +482,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
               VEHICLE_TYPE_LABELS[String(b.vehicle_type)] ||
               'Manual',
             license_number: b.license_number || '',
+            age: computeAgeOnDate(b.date_of_birth, day),
             notes: b.notes || '',
             has_multiple_booking: hasMultiple,
             contact_missing: contactMissing,
@@ -464,10 +505,17 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
           event_end_time: eventMeta.event_end_time,
           event_start_label: eventMeta.event_start_label,
           event_end_label: eventMeta.event_end_label,
+          event_schedule:
+            eventMeta.event_type === 'multi' ? eventMeta.schedule || [] : [],
           bookings: bookingPayload,
         });
       }
     }
+
+    const hasCbtDl196 = events.some((evt) => evt.is_cbt);
+    const certRow =
+      certBySiteKey.get(trim(loc.loc_abb).toLowerCase()) ||
+      certBySiteKey.get(trim(loc.location_name).toLowerCase());
 
     locationPayload.push({
       location_id: locationId,
@@ -475,6 +523,9 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
       location_abbreviation: loc.loc_abb || '',
       vehicle_status: vehicleStatus,
       events,
+      show_cbt_certificates: hasCbtDl196,
+      available_certificates: certRow ? Number(certRow.available_certificates) || 0 : 0,
+      certificates_low_stock: certRow ? Boolean(certRow.location_list_red) : false,
     });
   }
 
@@ -945,10 +996,59 @@ async function getClientDetails(pool, bookingId) {
     return { ok: false, message: 'Attendee details not found' };
   }
 
+  const dobKey = toMysqlDateKey(rows[0].date_of_birth);
   return {
     ok: true,
-    attendee: rows[0],
+    attendee: {
+      ...rows[0],
+      date_of_birth: dobKey && !dobKey.startsWith('0000') ? dobKey : '',
+      course_date: await getBookingCourseDate(pool, bid),
+    },
   };
+}
+
+/** First day of the booked course (YYYY-MM-DD), or '' if unknown. */
+async function getBookingCourseDate(pool, bookingId) {
+  // Ignore blank/zero dates (0000-00-00 is read back as 1899-11-29/30).
+  const dates = (await getBookingEventDates(pool, bookingId)).filter(
+    (d) => Number(d.slice(0, 4)) >= 1970
+  );
+  return dates.length ? [...dates].sort()[0] : '';
+}
+
+/**
+ * Public booking form parity (AttendeeForm.tsx): at least 16 on the course date,
+ * and a 16-year-old may only book Automatic (1) or own vehicle (3).
+ */
+async function validateAttendeeAgeForCourse(pool, bookingId, dobMysql, vehicleType) {
+  if (!dobMysql) return { valid: true };
+  const courseDate = await getBookingCourseDate(pool, bookingId);
+  if (!courseDate) return { valid: true };
+  const age = computeAgeOnDate(dobMysql, courseDate);
+  if (age == null) return { valid: true };
+  if (age < 16) {
+    return {
+      valid: false,
+      message: 'The student must be at least 16 years of age on the date of the course',
+    };
+  }
+  if (age === 16 && ![1, 3].includes(Number(vehicleType))) {
+    return {
+      valid: false,
+      message:
+        'As the student is 16 on the date of the course, only Automatic or Own Vehicle can be booked',
+    };
+  }
+  return { valid: true };
+}
+
+/** DD/MM/YYYY (or YYYY-MM-DD) → YYYY-MM-DD; '' when empty. */
+function ukDobToMysql(value) {
+  const raw = trim(value);
+  if (!raw) return '';
+  const uk = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (uk) return `${uk[3]}-${uk[2]}-${uk[1]}`;
+  return toMysqlDateKey(raw);
 }
 
 /**
@@ -972,10 +1072,19 @@ async function updateClientDetails(pool, bookingId, data) {
   const bres = existingRows[0];
   const contact1 = trim(data.contact1 || '').replace(/\s+/g, '');
   const contact2 = trim(data.contact2 || '').replace(/\s+/g, '');
-  const contact3 = trim(data.contact3 || '').replace(/\s+/g, '');
+  // Contact 3 and theory number are no longer edited here; stored values are left untouched.
   const email = trim(data.email || '');
   const licenceNo = trim(data.license_number || '').toUpperCase();
-  const theoryNo = trim(data.theory_number || '');
+  const dobRaw = trim(data.date_of_birth || '');
+  const dobCheck = validateUkDateOfBirth(dobRaw);
+  if (!dobCheck.valid) {
+    return { ok: false, message: dobCheck.message || 'Date of birth is not valid' };
+  }
+  const dateOfBirth = ukDobToMysql(dobRaw) || null;
+  const ageCheck = await validateAttendeeAgeForCourse(pool, bid, dateOfBirth, bres.vehicle_type);
+  if (!ageCheck.valid) {
+    return { ok: false, message: ageCheck.message };
+  }
 
   if (licenceNo) {
     const licenceCheck = validateDrivingLicenceNumber(licenceNo, {
@@ -991,17 +1100,17 @@ async function updateClientDetails(pool, bookingId, data) {
 
   await pool.query(
     `UPDATE booking_attendees
-     SET contact1 = ?, contact2 = ?, contact3 = ?, email = ?, license_number = ?, theory_number = ?
+     SET contact1 = ?, contact2 = ?, email = ?, license_number = ?, date_of_birth = ?
      WHERE booking_id = ?`,
-    [contact1, contact2, contact3, email, licenceNo, theoryNo, bid]
+    [contact1, contact2, email, licenceNo, dateOfBirth, bid]
   );
 
   if (bres.contact_card_id) {
     await pool.query(
       `UPDATE booking_attendees_dropdown
-       SET contact1 = ?, contact2 = ?, contact3 = ?, email = ?, license_number = ?, theory_number = ?
+       SET contact1 = ?, contact2 = ?, email = ?, license_number = ?, date_of_birth = ?
        WHERE id = ?`,
-      [contact1, contact2, contact3, email, licenceNo, theoryNo, bres.contact_card_id]
+      [contact1, contact2, email, licenceNo, dateOfBirth, bres.contact_card_id]
     );
   } else if (licenceNo) {
     const [matchRows] = await pool.query(
@@ -1011,9 +1120,9 @@ async function updateClientDetails(pool, bookingId, data) {
     if (matchRows && matchRows.length > 0) {
       await pool.query(
         `UPDATE booking_attendees_dropdown
-         SET contact1 = ?, contact2 = ?, contact3 = ?, email = ?, theory_number = ?
+         SET contact1 = ?, contact2 = ?, email = ?, date_of_birth = ?
          WHERE id = ?`,
-        [contact1, contact2, contact3, email, theoryNo, matchRows[0].id]
+        [contact1, contact2, email, dateOfBirth, matchRows[0].id]
       );
       await pool.query(
         'UPDATE booking_attendees SET contact_card_id = ? WHERE booking_id = ?',

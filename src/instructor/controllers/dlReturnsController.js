@@ -99,7 +99,8 @@ class InstructorDlReturnsController {
         ...req.query,
         lock_scr: '0',
         certificate_src: 'On-Site',
-        sort: 'book_asc',
+        // Book No highest-first by default; ?sort=book_asc flips it (header click).
+        sort: req.query.sort === 'book_asc' ? 'book_asc' : 'book_desc',
       };
       const data = await dlReturnsService.listDlReturns(this.pool, query);
       return res.json({ success: true, data });
