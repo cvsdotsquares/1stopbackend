@@ -751,22 +751,36 @@ async function listAttendingCustomers(pool, { page = 1, limit = RECORDS_PER_PAGE
   const items = [];
   for (const row of rows || []) {
     let resultLabel = 'Not yet submitted';
+    let resultDescription = '';
+    let resultUpdatedBy = '';
     try {
+      // Legacy search_users.php parity: result option joins on student_daily_report.report;
+      // "updated by" is an admin when updated_by = 0, otherwise the instructor (itineraries.id).
       const [resultRows] = await pool.query(
-        `SELECT itinary_result_options.\`option\` AS result_label
-         FROM student_daily_report
-         LEFT JOIN itinary_result_options
-           ON itinary_result_options.id = student_daily_report.result
-         WHERE student_daily_report.booking_id = ?
-         ORDER BY student_daily_report.id DESC
+        `SELECT iro.\`option\` AS result_label,
+                sdr.result_description,
+                CASE
+                  WHEN sdr.updated_by = 0 THEN TRIM(CONCAT(IFNULL(a.admin_fristname, ''), ' ', IFNULL(a.admin_lastname, '')))
+                  ELSE TRIM(CONCAT(IFNULL(i.fname, ''), ' ', IFNULL(i.lname, '')))
+                END AS updated_by_label,
+                sdr.updated_by_name
+         FROM student_daily_report sdr
+         INNER JOIN itinary_result_options iro ON iro.id = sdr.report
+         LEFT JOIN admin a ON sdr.updated_by = 0 AND a.admin_id = sdr.updated_by_id
+         LEFT JOIN itineraries i ON sdr.updated_by <> 0 AND i.id = sdr.updated_by
+         WHERE sdr.booking_id = ?
+         ORDER BY sdr.id DESC
          LIMIT 1`,
         [row.booking_id]
       );
-      if (resultRows?.[0]?.result_label) {
-        resultLabel = resultRows[0].result_label;
+      const res = resultRows?.[0];
+      if (res?.result_label) {
+        resultLabel = res.result_label;
+        resultDescription = res.result_description || '';
+        resultUpdatedBy = trim(res.updated_by_label) || trim(res.updated_by_name);
       }
-    } catch {
-      // optional tables may be missing in some envs
+    } catch (err) {
+      console.error('listAttendingCustomers: result lookup failed', err.message);
     }
 
     const courseFee = Number(row.total_amount ?? row.total_fees ?? 0);
@@ -795,6 +809,8 @@ async function listAttendingCustomers(pool, { page = 1, limit = RECORDS_PER_PAGE
       course_date: formatUkDate(row.course_date),
       on_hold: Number(row.on_hold) === 1,
       result: resultLabel,
+      result_description: resultDescription,
+      result_updated_by: resultUpdatedBy,
       license_number: row.license_number || '',
       email: row.email || '',
       contact1: row.contact1 || '',

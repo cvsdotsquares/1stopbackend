@@ -168,7 +168,8 @@ function formatDayHeading(day) {
         : dayNum % 10 === 3 && dayNum !== 13
           ? 'rd'
           : 'th';
-  return `${weekdays[d.getDay()]} ${months[d.getMonth()]} ${dayNum}${suffix} ${d.getFullYear()}`;
+  // e.g. "Tuesday 8th December 2026" (dddd Do MMMM YYYY)
+  return `${weekdays[d.getDay()]} ${dayNum}${suffix} ${months[d.getMonth()]} ${d.getFullYear()}`;
 }
 
 function formatTimeLabel(value) {
@@ -257,10 +258,11 @@ async function getEventItineraryMeta(pool, eventId, day) {
   );
   const eventType = eventRows?.[0]?.event_type || 'single';
   const [dateRows] = await pool.query(
-    `SELECT event_date, event_start_time, event_end_time
+    `SELECT event_date, event_start_time, event_end_time,
+            (event_date IS NULL OR YEAR(event_date) < 1900) AS is_tbc
      FROM course_event_dates
-     WHERE course_event_id = ? AND event_date != '0000-00-00'
-     ORDER BY event_date ASC`,
+     WHERE course_event_id = ?
+     ORDER BY is_tbc ASC, event_date ASC`,
     [eventId]
   );
 
@@ -268,25 +270,28 @@ async function getEventItineraryMeta(pool, eventId, day) {
   let eventStartTime = '';
   let eventEndTime = '';
   let lastDate = '';
+  // Confirmed dates first (in date order), then any TBC days.
   const schedule = (dateRows || []).map((row, index) => {
-    const dateKey = toMysqlDateKey(row.event_date);
+    const isTbc = Number(row.is_tbc) === 1;
+    const dateKey = isTbc ? '' : toMysqlDateKey(row.event_date);
     const start = row.event_start_time || '';
     const end = row.event_end_time || '';
-    if (dateKey === day) {
+    if (!isTbc && dateKey === day) {
       dayNumber = index + 1;
       eventStartTime = start;
       eventEndTime = end;
     }
-    lastDate = dateKey || lastDate;
+    if (!isTbc) lastDate = dateKey || lastDate;
     return {
       day_number: index + 1,
-      event_date: dateKey,
-      event_date_label: formatUkDateFromKey(dateKey),
+      event_date: isTbc ? 'TBC' : dateKey,
+      event_date_label: isTbc ? 'TBC' : formatUkDateFromKey(dateKey),
       event_start_time: start,
       event_end_time: end,
       event_start_label: formatTimeLabel(start),
       event_end_label: formatTimeLabel(end),
-      is_today: dateKey === day,
+      is_today: !isTbc && dateKey === day,
+      is_tbc: isTbc,
     };
   });
 
