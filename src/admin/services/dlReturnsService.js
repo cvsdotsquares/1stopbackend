@@ -142,6 +142,8 @@ function resolveAdminSiteEmail() {
 function transmissionLabel(value) {
   if (value === '' || value == null) return '';
   const key = Number(value);
+  // "2" was saved for Automatic by an older instructor-portal form.
+  if (key === 2) return VEHICLE_TYPE_LABELS[1];
   return VEHICLE_TYPE_LABELS[key] ?? String(value);
 }
 
