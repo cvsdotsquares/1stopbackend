@@ -424,7 +424,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
        ORDER BY course_event_dates.event_start_time ASC, booking_attendees.first_name ASC`,
       [day]
     ).then(([rows]) => rows || []),
-    getCbtCertificatesAvailability(pool),
+    getCbtCertificatesAvailability(pool, { unlockedOnly: true }),
   ]);
 
   const certBySiteKey = new Map();
@@ -530,7 +530,8 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
       events,
       show_cbt_certificates: hasCbtDl196,
       available_certificates: certRow ? Number(certRow.available_certificates) || 0 : 0,
-      certificates_low_stock: certRow ? Boolean(certRow.location_list_red) : false,
+      // No row means no empty certificates at the site: 0 is below the threshold, so red.
+      certificates_low_stock: certRow ? Boolean(certRow.location_list_red) : true,
     });
   }
 
