@@ -2,7 +2,13 @@
  * Port of legacy header.php data queries + vehicles.class.php getVehicleHeaderStatus().
  */
 
-async function getCbtCertificatesAvailability(pool) {
+/**
+ * Empty CBT certificates in On-Site books, per site.
+ * Admin header (legacy parity) counts every On-Site book. Pass `unlockedOnly` for the
+ * instructor portal, which can only issue from unlocked books.
+ */
+async function getCbtCertificatesAvailability(pool, { unlockedOnly = false } = {}) {
+  const lockFilter = unlockedOnly ? 'AND IFNULL(dr.is_locked, 0) = 0' : '';
   const [rows] = await pool.query(
     `SELECT l.loc_abb AS location_name, COUNT(drc.id) AS available_certificates,
       CASE WHEN COUNT(drc.id) <= 25 THEN 'bg-red' ELSE 'NORMAL' END AS status_color
@@ -10,6 +16,7 @@ async function getCbtCertificatesAvailability(pool) {
      INNER JOIN dl_returns dr ON dr.id = drc.dl_return_id
      INNER JOIN locations l ON l.id = dr.location_id
      WHERE dr.certificate_status = 'On-Site'
+       ${lockFilter}
        AND drc.certificate_voided = 'no'
        AND drc.duplicate_certificate = 'no'
        AND (

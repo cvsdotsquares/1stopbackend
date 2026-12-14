@@ -2,6 +2,7 @@ const {
   listAutomatedEmails,
   getAutomatedEmailById,
   getCoursesList,
+  getResultOptionsList,
   createAutomatedEmail,
   updateAutomatedEmail,
   toggleAutomatedEmailStatus,
@@ -52,7 +53,20 @@ class AutomatedEmailsController {
     }
   }
 
-  async getOne(req, res) {
+  async getResultOptions(req, res) {
+    try {
+      const options = await getResultOptionsList(this.pool);
+      return res.json({ success: true, data: options });
+    } catch (err) {
+      console.error('[ADMIN][AUTOMATED_EMAILS][GET_RESULT_OPTIONS]', err.message);
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to load result options',
+      });
+    }
+  }
+
+    async getOne(req, res) {
     try {
       const item = await getAutomatedEmailById(this.pool, req.params.id);
       if (!item) {

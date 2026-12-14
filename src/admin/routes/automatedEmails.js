@@ -7,6 +7,7 @@ function createAutomatedEmailsRoutes(pool) {
   const controller = new AutomatedEmailsController(pool);
 
   router.get('/courses', requireAdminSession, (req, res) => controller.getCourses(req, res));
+  router.get('/result-options', requireAdminSession, (req, res) => controller.getResultOptions(req, res));
   router.get('/', requireAdminSession, (req, res) => controller.list(req, res));
   router.post('/', requireAdminSession, (req, res) => controller.create(req, res));
   router.get('/:id', requireAdminSession, (req, res) => controller.getOne(req, res));

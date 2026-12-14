@@ -1,6 +1,112 @@
 const cron = require('node-cron');
 const { transporter, getMailFrom, getMailFromAddress, getReplyTo } = require('../utils/emailService');
 const { replaceTokens } = require('../utils/tokenReplacer');
+const { ruleCourseIds, ruleResultIds } = require('../admin/services/automatedEmailsService');
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Public site base URL (with trailing slash) for links and images in emails.
+ * A localhost PHP_SITE_URL can't be loaded by mail clients, so fall back to SITE_URL.
+ */
+function resolveEmailSiteUrl() {
+  const candidates = [process.env.PHP_SITE_URL, process.env.SITE_URL, 'https://www.1stopinstruction.com/'];
+  const pick =
+    candidates.find((u) => u && !/\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(String(u))) ||
+    candidates[candidates.length - 1];
+  const url = String(pick).trim().replace(/^http:\/\//i, 'https://');
+  return url.endsWith('/') ? url : `${url}/`;
+}
+
+/**
+ * Legacy admin/Emails/html/automated_email_layout.php: 1Stop header, "Dear {first name}",
+ * rule content, Kind Regards + contact block, Roadcraft strap, links, unsubscribe, footer.
+ * {id} (unsubscribe link) is replaced by the caller.
+ */
+function buildAutomatedEmailHtml({ siteUrl, firstName, content, siteContact, siteEmail }) {
+  const font = 'font-family:Arial,sans-serif;';
+  const contact = escapeHtml(siteContact || '0800 848 8418');
+  const email = escapeHtml(siteEmail || 'info@1stopinstruction.com');
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0" />
+  <title>1stopinstruction.com</title>
+</head>
+<body style="margin:0; padding:0;">
+  <div align="center">
+    <table width="800" border="0" align="center" style="background:#f5f5f5; border:1px solid #e0e0e0; padding:5px;">
+      <tbody>
+        <tr>
+          <td><img src="${siteUrl}images/header-img.jpg" width="784" height="177" alt="1 Stop Instruction" style="display:block;" /></td>
+        </tr>
+        <tr>
+          <td>
+            <table width="100%" border="0" style="background:#ffffff; padding:10px; margin:0;">
+              <tbody>
+                <tr>
+                  <td style="font-size:9pt;${font}">
+                    Dear ${escapeHtml(String(firstName || '').trim() || 'Student')},
+                    <p></p>
+                    ${content || ''}
+                    <p></p>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="color:black;font-size:9pt;${font}">Kind Regards,</td>
+                </tr>
+                <tr>
+                  <td>
+                    <table width="100%" border="0">
+                      <tbody>
+                        <tr>
+                          <td colspan="2">
+                            <p style="margin:8px 0;"><b><i><span style="font-size:13.5pt;${font}">1 Stop Instruction</span></i></b></p>
+                          </td>
+                        </tr>
+                        <tr>
+                          <td align="left" valign="middle">
+                            <a href="${siteUrl}"><img src="${siteUrl}images/logo.png" width="90" alt="1 Stop Instruction" /></a>
+                          </td>
+                          <td width="45%" valign="top" style="width:45%;">
+                            <p style="margin:0;font-size:9pt;${font}color:navy;">
+                              <strong>Contact:</strong><br />
+                              Tel: <a href="tel:02085977333">020 8597 7333</a><br />
+                              Freephone: <a href="tel:${contact.replace(/\s+/g, '')}">${contact}</a><br />
+                              Email: <a href="mailto:${email}">${email}</a><br />
+                              Web: <a href="${siteUrl}">${siteUrl}</a>
+                            </p>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td>
+            <p align="center" style="text-align:center;background:#e6e6e8;margin:0;padding:6px 0;"><b><i><span style="font-size:10pt;${font}">"Roadcraft professionals for all categories of driving"</span></i></b></p>
+            <p style="${font}text-align:center;font-size:9.5pt;">Please visit our website for <a href="${siteUrl}contactus">directions</a> and our <a href="${siteUrl}termsandconditions">terms &amp; conditions</a></p>
+            <p style="${font}text-align:center;font-size:9.5pt;">You may <a href="${siteUrl}users/unsubscribe/{id}">unsubscribe</a> at any time</p>
+            <p style="margin-bottom:0;"><img src="${siteUrl}images/footer-img.jpg" width="786" height="55" alt="" /></p>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>`;
+}
 
 /**
  * Course-linked automated follow-up emails cron.
@@ -29,7 +135,13 @@ class AutomatedEmailCron {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
-  async processAutomatedEmails() {
+  /**
+   * @param {object} [opts]
+   * @param {number} [opts.onlyRuleId] Test helper: run just this rule (even if Inactive).
+   * @param {boolean} [opts.dryRun] Test helper: list matches only — no email, no log, no last_sent.
+   * @param {boolean} [opts.skipDailyGuard] Test helper: resend even if already sent today.
+   */
+  async processAutomatedEmails({ onlyRuleId = 0, dryRun = false, skipDailyGuard = false } = {}) {
     if (this.isRunning) {
       console.log('[AUTOMATED EMAIL CRON] Previous execution still running, skipping...');
       return;
@@ -39,18 +151,28 @@ class AutomatedEmailCron {
     try {
       console.log('[AUTOMATED EMAIL CRON] Scanning active automated email rules...');
 
+      const ruleId = Number(onlyRuleId) || 0;
       const [activeRules] = await this.pool.query(
-        `SELECT id, course_id, subject, automated_email_content, day, month, year
+        `SELECT id, course_id, course_ids, result_ids, subject, automated_email_content, day, month, year
          FROM automated_emails
-         WHERE status = 1`
+         WHERE ${ruleId ? 'id = ?' : 'status = 1'}`,
+        ruleId ? [ruleId] : []
       );
 
       if (!activeRules || activeRules.length === 0) {
-        console.log('[AUTOMATED EMAIL CRON] No active automated email rules found');
+        console.log(
+          ruleId
+            ? `[AUTOMATED EMAIL CRON] No automated email rule with id ${ruleId}`
+            : '[AUTOMATED EMAIL CRON] No active automated email rules found'
+        );
         return;
       }
 
-      const siteUrl = process.env.PHP_SITE_URL || process.env.SITE_URL || 'https://www.1stopinstruction.com/';
+      const siteUrl = resolveEmailSiteUrl();
+      const [settingsRows] = await this.pool.query(
+        'SELECT site_contact, site_email FROM settings LIMIT 1'
+      );
+      const siteSettings = settingsRows?.[0] || {};
 
       for (const rule of activeRules) {
         const targetDate = this.calculateTargetDate(rule);
@@ -58,8 +180,9 @@ class AutomatedEmailCron {
           continue;
         }
 
-        const courseId = Number(rule.course_id);
-        if (!courseId || courseId <= 0) {
+        const courseIds = ruleCourseIds(rule);
+        const resultIds = ruleResultIds(rule);
+        if (!courseIds.length || !resultIds.length) {
           continue;
         }
 
@@ -76,22 +199,37 @@ class AutomatedEmailCron {
            JOIN booking_attendees ba ON ba.booking_id = b.id
            WHERE b.status = 1
              AND IFNULL(b.on_hold, 0) = 0
-             AND sdr.report = 1
+             AND sdr.report IN (?)
              AND ba.autoreminder_email = 1
-             AND b.course_id = ?
+             AND b.course_id IN (?)
              AND DATE(sdr.report_day) = ?
              AND ba.email IS NOT NULL
              AND TRIM(ba.email) != ''`,
-          [courseId, targetDate]
+          [resultIds, courseIds, targetDate]
         );
 
         if (!passedAttendees || passedAttendees.length === 0) {
+          if (ruleId) {
+            console.log(
+              `[AUTOMATED EMAIL CRON] Rule #${rule.id} matched 0 students: needs a result in [${resultIds.join(', ')}] ` +
+                `dated ${targetDate} on course [${courseIds.join(', ')}] (booking confirmed, not on hold, reminders on, email set)`
+            );
+          }
           continue;
         }
 
         console.log(
           `[AUTOMATED EMAIL CRON] Rule #${rule.id} ("${rule.subject}") matched ${passedAttendees.length} student(s) from ${targetDate}`
         );
+
+        if (dryRun) {
+          for (const student of passedAttendees) {
+            console.log(
+              `[AUTOMATED EMAIL CRON][DRY RUN] rule #${rule.id} would email booking ref ${student.booking_ref}`
+            );
+          }
+          continue;
+        }
 
         let sentForThisRule = false;
 
@@ -112,7 +250,12 @@ class AutomatedEmailCron {
             [student.booking_ref, rule.subject]
           );
 
-          if (alreadySent && alreadySent.length > 0) {
+          if (!skipDailyGuard && alreadySent && alreadySent.length > 0) {
+            if (ruleId) {
+              console.log(
+                `[AUTOMATED EMAIL CRON] Skipped ref ${student.booking_ref}: rule #${rule.id} already sent it today`
+              );
+            }
             continue;
           }
 
@@ -128,39 +271,13 @@ class AutomatedEmailCron {
           }
           rawContent = rawContent.replace(/{id}/g, encodedId);
 
-          const pupilName = `${student.first_name || ''} ${student.sur_name || ''}`.trim();
-          const html = `<!DOCTYPE html>
-<html>
-<head>
-  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-  <title>${rule.subject}</title>
-</head>
-<body style="margin:0;padding:0;font-family:Arial,sans-serif;font-size:13px;line-height:1.5;color:#333;background:#f9f9f9;">
-  <div align="center" style="padding:20px 0;">
-    <table width="700" cellpadding="0" cellspacing="0" border="0" style="background:#fff;border:1px solid #e0e0e0;border-radius:4px;overflow:hidden;">
-      <tr>
-        <td>
-          <img src="${siteUrl}images/header-img.jpg" width="700" alt="1 Stop Instruction" style="display:block;max-width:100%;height:auto;" />
-        </td>
-      </tr>
-      <tr>
-        <td style="padding:24px;">
-          <p>Dear <strong>${pupilName || 'Student'}</strong>,</p>
-          <div style="margin:15px 0;">
-            ${rawContent}
-          </div>
-          <hr style="border:0;border-top:1px solid #eee;margin:25px 0;" />
-          <p style="margin:0;font-size:12px;color:#777;">
-            <strong>1 Stop Instruction</strong><br />
-            Telephone: 020 8597 7333 | Freephone: 0800 848 8418<br />
-            Email: <a href="mailto:info@1stopinstruction.com">info@1stopinstruction.com</a> | Website: <a href="https://www.1stopinstruction.com">1stopinstruction.com</a>
-          </p>
-        </td>
-      </tr>
-    </table>
-  </div>
-</body>
-</html>`;
+          const html = buildAutomatedEmailHtml({
+            siteUrl,
+            firstName: student.first_name,
+            content: rawContent,
+            siteContact: siteSettings.site_contact,
+            siteEmail: siteSettings.site_email,
+          }).replace(/{id}/g, encodedId);
 
           const recipientEmail = (process.env.CRON_EMAILS_OVERRIDE_TO || email).trim();
           const mailOptions = {
@@ -176,16 +293,20 @@ class AutomatedEmailCron {
             await transporter.sendMail(mailOptions);
             emailStatus = 1;
             sentForThisRule = true;
-            console.log(`[AUTOMATED EMAIL CRON] Sent "${rule.subject}" to ${email} (ref: ${student.booking_ref})`);
+            console.log(
+              recipientEmail === email
+                ? `[AUTOMATED EMAIL CRON] Sent "${rule.subject}" to ${email} (ref: ${student.booking_ref})`
+                : `[AUTOMATED EMAIL CRON] Sent "${rule.subject}" to ${recipientEmail} (override; ref: ${student.booking_ref})`
+            );
           } catch (sendErr) {
-            console.error(`[AUTOMATED EMAIL CRON] Error sending to ${email}:`, sendErr.message);
+            console.error(`[AUTOMATED EMAIL CRON] Error sending to ${recipientEmail}:`, sendErr.message);
           } finally {
             try {
               await this.pool.query(
                 `INSERT INTO email_logs (\`to\`, cc, bcc, \`from\`, subject, email_content, email_by, status, type, book_ref, created)
                  VALUES (?, '', '', ?, ?, ?, 'a', ?, 'Automated Email', ?, NOW())`,
                 [
-                  email,
+                  recipientEmail,
                   getMailFromAddress(),
                   rule.subject,
                   html,
