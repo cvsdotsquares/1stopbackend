@@ -3,44 +3,48 @@
  */
 
 /**
- * Empty CBT certificates in On-Site books, per site.
- * Admin header (legacy parity) counts every On-Site book. Pass `unlockedOnly` for the
- * instructor portal, which can only issue from unlocked books.
+ * Empty CBT certificates per site — the ones an instructor can actually issue:
+ * unlocked On-Site books only. Shared by the admin dashboard/header and the
+ * instructor itinerary so both show the same number.
+ * A site with On-Site books but no available certificates is returned with 0 (red).
  */
-async function getCbtCertificatesAvailability(pool, { unlockedOnly = false } = {}) {
-  const lockFilter = unlockedOnly ? 'AND IFNULL(dr.is_locked, 0) = 0' : '';
+async function getCbtCertificatesAvailability(pool) {
   const [rows] = await pool.query(
-    `SELECT l.loc_abb AS location_name, COUNT(drc.id) AS available_certificates,
-      CASE WHEN COUNT(drc.id) <= 25 THEN 'bg-red' ELSE 'NORMAL' END AS status_color
-     FROM dl_return_certificates drc
-     INNER JOIN dl_returns dr ON dr.id = drc.dl_return_id
+    `SELECT l.loc_abb AS location_name,
+       COUNT(CASE
+         WHEN IFNULL(dr.is_locked, 0) = 0
+          AND drc.certificate_voided = 'no'
+          AND drc.duplicate_certificate = 'no'
+          AND (drc.attendee_id IS NULL OR drc.attendee_id = 0)
+          AND (drc.attendee_name IS NULL OR drc.attendee_name = '')
+          AND (drc.attendee_licence IS NULL OR drc.attendee_licence = '')
+          AND (drc.instructor_id IS NULL OR drc.instructor_id = 0)
+          AND (drc.instructor_certificate IS NULL OR drc.instructor_certificate = '')
+          AND (drc.completion_date IS NULL OR drc.completion_date = '0000-00-00')
+          AND (drc.start_time IS NULL OR drc.start_time = '')
+          AND (drc.completion_time IS NULL OR drc.completion_time = '')
+          AND (drc.restriction IS NULL OR drc.restriction = '')
+          AND (drc.transmission IS NULL OR drc.transmission = '')
+         THEN drc.id
+       END) AS available_certificates
+     FROM dl_returns dr
      INNER JOIN locations l ON l.id = dr.location_id
+     LEFT JOIN dl_return_certificates drc ON drc.dl_return_id = dr.id
      WHERE dr.certificate_status = 'On-Site'
-       ${lockFilter}
-       AND drc.certificate_voided = 'no'
-       AND drc.duplicate_certificate = 'no'
-       AND (
-         (drc.attendee_id IS NULL OR drc.attendee_id = 0)
-         AND (drc.attendee_name IS NULL OR drc.attendee_name = '')
-         AND (drc.attendee_licence IS NULL OR drc.attendee_licence = '')
-         AND (drc.instructor_id IS NULL OR drc.instructor_id = 0)
-         AND (drc.instructor_certificate IS NULL OR drc.instructor_certificate = '')
-         AND (drc.completion_date IS NULL OR drc.completion_date = '0000-00-00')
-         AND (drc.start_time IS NULL OR drc.start_time = '')
-         AND (drc.completion_time IS NULL OR drc.completion_time = '')
-         AND (drc.restriction IS NULL OR drc.restriction = '')
-         AND (drc.transmission IS NULL OR drc.transmission = '')
-       )
      GROUP BY l.id
      ORDER BY l.loc_abb`
   );
 
-  return rows.map((row) => ({
-    location_name: row.location_name,
-    available_certificates: Number(row.available_certificates),
-    status_color: row.status_color,
-    location_list_red: row.status_color === 'bg-red',
-  }));
+  return rows.map((row) => {
+    const count = Number(row.available_certificates) || 0;
+    const statusColor = count <= 25 ? 'bg-red' : 'NORMAL';
+    return {
+      location_name: row.location_name,
+      available_certificates: count,
+      status_color: statusColor,
+      location_list_red: statusColor === 'bg-red',
+    };
+  });
 }
 
 async function queryVehicleStatusGroup(pool, column, fieldOrder, locationId = 0) {

@@ -424,7 +424,7 @@ async function getInstructorDailyItinerary(pool, dayParam, instructorId) {
        ORDER BY course_event_dates.event_start_time ASC, booking_attendees.first_name ASC`,
       [day]
     ).then(([rows]) => rows || []),
-    getCbtCertificatesAvailability(pool, { unlockedOnly: true }),
+    getCbtCertificatesAvailability(pool),
   ]);
 
   const certBySiteKey = new Map();
